@@ -112,7 +112,7 @@ const HTML = `<!DOCTYPE html><html><body>
 const press = key => `document.dispatchEvent(new KeyboardEvent('keydown',
   { key: '${key}', ctrlKey: true, shiftKey: true, bubbles: true }));`;
 
-async function boot(browser, mode, target) {
+async function boot(browser, mode, target, components = COMPONENTS) {
   const page = target || await browser.newPage();
   await page.setContent(HTML);
 
@@ -145,7 +145,7 @@ async function boot(browser, mode, target) {
     void url;
   }, { url: COMPONENT_URL, mode });
 
-  await page.evaluate(c => { window.__COMPONENTS__ = c; }, COMPONENTS);
+  await page.evaluate(c => { window.__COMPONENTS__ = c; }, components);
   await page.evaluate(code => { (0, eval)(code); }, bundle);
   await page.evaluate(url => window.__listeners.forEach(fn => fn({ componentsUrl: url })), COMPONENT_URL);
 
@@ -162,6 +162,74 @@ const snapshot = page => page.evaluate(() => ({
   highlighted: document.getElementById('q1-0-label')?.classList.contains('netacad-solver-highlight'),
 }));
 
+async function testExportAnswers(browser) {
+  console.log('\n== Export answers feedback and download ==');
+  const page = await browser.newPage({ viewport: { width: 320, height: 280 } });
+  try {
+    await boot(browser, 'safe', page, []);
+    const controls = page.locator('#netacad-solver-controls');
+    await controls.locator(':scope > summary').click();
+    const button = controls.getByRole('button', { name: 'Export answers', exact: true });
+    const status = controls.locator('#netacad-solver-export-status');
+    const hasStatus = await status.count() === 1;
+    check('Export answers describes the JSON download and has a live status', hasStatus
+      && await button.getAttribute('aria-describedby') === 'netacad-solver-export-status'
+      && await status.getAttribute('role') === 'status' && /JSON/.test(await status.textContent()));
+    if (!hasStatus) return;
+
+    await button.scrollIntoViewIfNeeded();
+    const box = await button.boundingBox();
+    check('Export answers fits a narrow panel with a full-size tap target', box?.height >= 44
+      && box.x >= 0 && box.x + box.width <= 320 && box.y >= 0 && box.y + box.height <= 280);
+
+    let downloads = 0;
+    page.on('download', () => { downloads++; });
+    const waitForStatus = text => page.waitForFunction(text =>
+      document.getElementById('netacad-solver-export-status').textContent.includes(text), text, { timeout: 5000 });
+    await button.press('Enter');
+    await waitForStatus('No answers loaded');
+    check('an empty export explains how to proceed without downloading a file', downloads === 0);
+
+    await page.evaluate(({ components, url }) => {
+      window.__COMPONENTS__ = components;
+      window.__listeners.forEach(listener => listener({ componentsUrl: url }));
+      window.__createObjectURL = URL.createObjectURL;
+      URL.createObjectURL = () => { throw new Error('Download unavailable'); };
+    }, { components: COMPONENTS, url: `${COMPONENT_URL}?export` });
+    await page.waitForSelector('#q1-0-label.netacad-solver-highlight');
+    await button.press('Enter');
+    await waitForStatus('Could not start the download');
+    check('a failed export explains the error and can be retried', downloads === 0 && await button.isEnabled());
+
+    await page.evaluate(() => {
+      URL.createObjectURL = window.__createObjectURL;
+      const fetch = window.fetch;
+      const ready = new Promise(resolve => { window.__finishExport = resolve; });
+      window.__exportFetches = 0;
+      window.fetch = async url => {
+        window.__exportFetches++;
+        await ready;
+        return fetch(url);
+      };
+    });
+    await button.press('Enter');
+    await waitForStatus('Preparing report');
+    await button.evaluate(element => element.click());
+    check('preparing a report keeps keyboard focus and blocks duplicate export clicks', await button.isDisabled()
+      && await button.evaluate(element => document.activeElement === element && window.__exportFetches === 1));
+
+    const downloading = page.waitForEvent('download');
+    await page.evaluate(() => window.__finishExport());
+    const download = await downloading;
+    await waitForStatus('Download started: 2 questions');
+    const report = JSON.parse(fs.readFileSync(await download.path(), 'utf8'));
+    check('a successful export downloads the report and confirms the question count', downloads === 1
+      && /^netacad-answers-\d+\.json$/.test(download.suggestedFilename()) && report.questions.length === 2);
+  } finally {
+    await page.close();
+  }
+}
+
 async function main() {
   const pw = loadPlaywright();
 
@@ -176,6 +244,7 @@ async function main() {
   const page = await boot(browser);
 
   console.log('Running real-browser solver suite...\n');
+  await testExportAnswers(browser);
 
   console.log('== Idle must never solve ==');
   await page.waitForTimeout(5000);

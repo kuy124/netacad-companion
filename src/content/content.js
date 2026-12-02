@@ -441,24 +441,25 @@ const buildAnswerReport = async () => {
   };
 };
 
-const downloadAnswerReport = async () => {
-  try {
-    const report = await buildAnswerReport();
-    const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
+const downloadAnswerReport = async controls => {
+  const report = await buildAnswerReport();
+  const count = report.questions.length;
+  if (!count) return 0;
 
+  const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+  const link = document.createElement('a');
+  const url = URL.createObjectURL(blob);
+  try {
     link.href = url;
     link.download = `netacad-answers-${Date.now()}.json`;
-    document.body.appendChild(link);
+    link.hidden = true;
+    controls.appendChild(link);
     link.click();
+  } finally {
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
-    return report.questions.length;
-  } catch (e) {
-    console.error('[netacad-solver] export failed', e);
-    return 0;
   }
+  return count;
 };
 
 // Exposed for the test suite (and manual console use) to inspect the report.
@@ -574,10 +575,12 @@ const ensureModeBadge = () => {
           #${MODE_CONTROLS_ID} .solver-select:hover { background: #5aaf3c; border-color: #4a902e; }
           #${MODE_CONTROLS_ID} .solver-select kbd { color: #274b19; border-color: #4a902e; background: #ffffff4d; }
           #${MODE_CONTROLS_ID} .solver-export {
-            display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; min-height: 34px;
-            margin-top: 8px; padding: 6px 10px; border: 1px solid #c9d2d6; border-radius: 3px; background: #fff; color: #273139; font-weight: 600;
+            display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px;
+            margin-top: 8px; padding: 8px 10px; border: 1px solid #7a868c; border-radius: 3px; background: #fff; font-weight: 600;
           }
-          #${MODE_CONTROLS_ID} .solver-export:hover { border-color: #6abf4b; background: #f5f9f2; }
+          #${MODE_CONTROLS_ID} .solver-export:not([aria-disabled="true"]):hover { border-color: var(--solver-accent); background: #f5f9f2; }
+          #${MODE_CONTROLS_ID} .solver-export[aria-disabled="true"] { cursor: wait; background: #eef2f4; }
+          #${MODE_CONTROLS_ID} .solver-export-status { margin: 6px 0 0 37px; color: #59636b; font-size: 12px; }
           #${MODE_CONTROLS_ID} .solver-close { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 3px; color: #59636b; }
           #${MODE_CONTROLS_ID} .solver-close:hover { background: #edf0f1; color: #273139; }
           #${MODE_CONTROLS_ID} :focus-visible { outline: 2px solid #1673a5; outline-offset: 3px; }
@@ -620,7 +623,11 @@ const ensureModeBadge = () => {
           </label>
           <footer class="solver-footer">
             <button type="button" class="solver-select" aria-label="Select answers" aria-keyshortcuts="Control+Shift+Y"><span>Select answers</span><span class="solver-shortcut" aria-hidden="true"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Y</kbd></span></button>
-            <button type="button" class="solver-export" aria-label="Export answers for diagnosis"><span>Export answers</span></button>
+            <button type="button" class="solver-export" aria-describedby="netacad-solver-export-status">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4"/></svg>
+              <span>Export answers</span>
+            </button>
+            <p id="netacad-solver-export-status" class="solver-export-status" role="status">Download a JSON report.</p>
           </footer>
         </section>`;
       const closeControls = () => {
@@ -632,8 +639,23 @@ const ensureModeBadge = () => {
         requestSolve();
         closeControls();
       });
-      controls.querySelector('.solver-export').addEventListener('click', () => {
-        void downloadAnswerReport();
+      const exportButton = controls.querySelector('.solver-export');
+      const exportStatus = controls.querySelector('#netacad-solver-export-status');
+      exportButton.addEventListener('click', async () => {
+        if (exportButton.getAttribute('aria-disabled') === 'true') return;
+        exportButton.setAttribute('aria-disabled', 'true');
+        exportStatus.textContent = 'Preparing report…';
+        try {
+          const count = await downloadAnswerReport(controls);
+          exportStatus.textContent = count
+            ? `Download started: ${count} ${count === 1 ? 'question' : 'questions'}.`
+            : 'No answers loaded. Open a quiz and try again.';
+        } catch (error) {
+          console.error('[netacad-solver] export failed', error);
+          exportStatus.textContent = 'Could not start the download. Try again.';
+        } finally {
+          exportButton.removeAttribute('aria-disabled');
+        }
       });
       controls.querySelectorAll('button[data-mode]').forEach(button => {
         button.addEventListener('click', () => setMode(button.dataset.mode));

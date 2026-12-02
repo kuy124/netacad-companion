@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.6
+
+- **Export answers** identifies the JSON download and shows when it is preparing, starts, or needs a retry.
+- Exporting before questions load shows what to do next. Repeat clicks during export no longer start duplicate downloads.
+
 ## 0.1.5
 
 - Easy and Brutal index questions as they render, reducing full-page scans on long quizzes.
