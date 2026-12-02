@@ -106,7 +106,7 @@ const HTML = `<!DOCTYPE html><html><body>
   <div class="m1"><div>Match the step to its order.</div>
     <button data-id="0">4th</button><button data-id="0">Apply policies.</button>
     <button data-id="1">1st</button><button data-id="1">Identify assets.</button></div>
-  <button id="submit">Submit</button>
+  <button id="submit" onclick="this.dataset.submitCount = Number(this.dataset.submitCount || 0) + 1">Submit</button>
 </body></html>`;
 
 const press = key => `document.dispatchEvent(new KeyboardEvent('keydown',
@@ -155,6 +155,7 @@ async function boot(browser, mode, target) {
 const snapshot = page => page.evaluate(() => ({
   clicks: window.__clicks.length,
   clickList: [...window.__clicks],
+  submitCount: Number(document.getElementById('submit')?.dataset.submitCount || 0),
   correct: document.getElementById('q1-0-input')?.checked,
   wrong: document.getElementById('q1-1-input')?.checked,
   accent: document.getElementById('q1-0-label')?.classList.contains('netacad-solver-highlight-accent'),
@@ -443,9 +444,10 @@ async function main() {
   check('one menu across top, same-origin, cross-origin and nested frames',
     menuCounts.length === 4 && menuCounts[0] === 1
       && menuCounts.slice(1).every(count => count === 0), JSON.stringify(menuCounts));
-  check('embedded course solvers still run',
-    (await Promise.all(framed.frames().slice(1).map(snapshot)))
-      .every(state => state.correct && state.clickList.includes('submit')));
+  const embedded = await Promise.all(framed.frames().slice(1).map(snapshot));
+  check('embedded course solvers still run', embedded.every(state => state.correct && state.submitCount > 0));
+  check('each embedded quiz submits once even when multiple scripts can see it',
+    embedded.every(state => state.submitCount === 1), JSON.stringify(embedded));
   await remote.goto(`${courseUrl}?page=2`);
   await boot(browser, 'brutal', remote);
   await framed.waitForTimeout(700);
@@ -735,6 +737,32 @@ async function main() {
   await firstQuestion.locator('#chapter-submit').click();
   check('the user can submit that first question normally', await course.evaluate(() =>
     window.__chapterSubmits.length === 1 && window.__chapterSubmits[0].correct));
+  await course.evaluate(() => {
+    window.__holdTopic = false;
+    const topic = document.querySelector('[data-topic="12.1"]');
+    topic.firstChild.textContent = '12.1.2. Nested reading';
+    topic.querySelector('img').alt = 'start';
+    topic.querySelector('span:not([class])').textContent = '0 / 1';
+    const stale = document.createElement('iframe');
+    document.querySelector('#checklist-course').before(stale);
+    stale.contentDocument.title = 'Course | 12.1.2. Stale reading';
+    stale.contentDocument.body.innerHTML = '<section class="component"><h2 class="js-heading">Stale content</h2></section>';
+    stale.hidden = true;
+    const open = topic.onclick;
+    topic.onclick = () => {
+      open();
+      document.querySelector('#checklist-course').contentDocument.title = 'Course | 12.1.2. Nested reading';
+    };
+  });
+  await chapterControls.evaluate(element => { element.open = true; });
+  await chapterPace.fill('0.1');
+  await chapterStart.click();
+  await course.waitForFunction(() => !document.querySelector('#netacad-solver-controls').dataset.checklistRunning,
+    undefined, { timeout: 20000 });
+  check('nested topic numbers retain their full identity and ignore hidden stale readers', await course.evaluate(() =>
+    document.querySelector('[data-topic="12.1"] img').alt === 'completed'
+      && !document.querySelector('.solver-checklist-issues').textContent.includes('Nested reading')),
+    await chapterStatus.textContent() + ' ' + await chapterControls.locator('.solver-checklist-issues').textContent());
   await course.close();
 
   console.log('\n== Ordered reading, nested scrolling and bounded rechecks ==');
@@ -1073,6 +1101,21 @@ async function main() {
   check('full playback remains available and Stop pauses the automated video', await smart.evaluate(count =>
     window.__mediaEvents.filter(event => event.type === 'seeking').length === count
       && window.__smartVideo.paused && !window.__smartVideo.muted && window.__smartVideo.loop, priorSeeks));
+  await smart.evaluate(() => {
+    const topic = document.querySelector('[data-topic="12.1"]');
+    topic.addEventListener('click', async () => {
+      document.querySelector('#smart-course').contentDocument.querySelector('.vjs-big-play-button').click();
+      window.__smartVideo.muted = true;
+      await window.__smartVideo.play();
+    });
+  });
+  await smartStart.click();
+  await smart.waitForFunction(() => document.querySelector('.solver-checklist-status').textContent.includes('playing video')
+    && window.__smartVideo.currentTime > 0.5);
+  await smartControls.locator('.solver-checklist-stop').click();
+  await smart.waitForFunction(() => !document.querySelector('#netacad-solver-controls').dataset.checklistRunning);
+  check('Stop also pauses a video that was already playing before the checklist reached it', await smart.evaluate(() =>
+    window.__smartVideo.paused && window.__smartVideo.muted && window.__smartVideo.loop));
   await smart.close();
   await smartContext.close();
 

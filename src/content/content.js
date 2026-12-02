@@ -2,26 +2,25 @@ import {
   deepHtmlSearch,
   deepHtmlSearchAll,
   deepHtmlFindByTextContent,
-  enableTextSelectionRecursive,
-  deepHtmlFindByTextContentPart, findVisibleFromComponents,
-  findElementsByIdClassAsync,
+  enableTextSelection,
   unwrapElementContent
 } from "./domHelper";
 import { mountChapterChecklist } from "./chapterChecklist";
 
 let isSuspendRunning = false;
 let suspendTask = Promise.resolve();
-const components = [];
+const components = new Map();
 let questions = [];
-const componentUrls = [];
+const componentUrls = new Set();
 const loadingComponentUrls = new Set();
 const processedAccordionQuestions = new WeakSet();
+const resolvedQuestionDivs = new Map();
 
 const isExtensionContextValid = () => Boolean(globalThis.chrome?.runtime?.id);
 const isExtensionContextInvalidatedError = error =>
   /extension context invalidated/i.test(String(error?.message || error));
 
-const QUESTION_REFRESH_DEBOUNCE = 250;
+const QUESTION_REFRESH_DEBOUNCE = 50;
 const HIGHLIGHT_CLASS = 'netacad-solver-highlight';
 const HIGHLIGHT_ACCENT_CLASS = 'netacad-solver-highlight-accent';
 const HIGHLIGHT_CSS = `
@@ -63,8 +62,6 @@ let highlightsVisible = true;
 let lastToggleAt = 0;
 
 const normalizeElementText = text => String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
-const isObjectReference = value =>
-  (typeof value === 'object' && value !== null) || typeof value === 'function';
 
 // Minimal HSL -> RGB (h in degrees, s/l in 0..1) returning rounded 0-255 parts.
 const hslToRgb = (h, s, l) => {
@@ -179,11 +176,15 @@ const highlightElement = (element, { accentIndex } = {}) => {
 
   try {
     ensureHighlightStyle(element.getRootNode());
-    element.classList.add(HIGHLIGHT_CLASS);
+    if (!element.classList.contains(HIGHLIGHT_CLASS))
+      element.classList.add(HIGHLIGHT_CLASS);
 
     if (accentIndex !== undefined) {
-      element.classList.add(HIGHLIGHT_ACCENT_CLASS);
-      element.style.setProperty('--netacad-hl-accent-rgb', accentRgbForIndex(accentIndex));
+      const color = accentRgbForIndex(accentIndex);
+      if (!element.classList.contains(HIGHLIGHT_ACCENT_CLASS))
+        element.classList.add(HIGHLIGHT_ACCENT_CLASS);
+      if (element.style.getPropertyValue('--netacad-hl-accent-rgb') !== color)
+        element.style.setProperty('--netacad-hl-accent-rgb', color);
     }
   } catch (e) {
   }
@@ -196,6 +197,12 @@ const isVisibleElement = (element, requireViewport = true) => {
   try {
     const visibilityElement = element.nodeType === Node.DOCUMENT_FRAGMENT_NODE ? element.host : element;
     const view = visibilityElement?.ownerDocument?.defaultView || window;
+    const rect = visibilityElement?.getBoundingClientRect?.();
+    if (!rect || rect.width <= 0 || rect.height <= 0)
+      return false;
+    if (requireViewport && (rect.bottom <= 0 || rect.right <= 0 || rect.top >= view.innerHeight || rect.left >= view.innerWidth))
+      return false;
+
     let currentElement = visibilityElement;
 
     while (currentElement?.nodeType === 1) {
@@ -209,15 +216,7 @@ const isVisibleElement = (element, requireViewport = true) => {
       currentElement = currentElement.parentElement || currentElement.getRootNode?.()?.host;
     }
 
-    const rect = visibilityElement?.getBoundingClientRect?.();
-
-    if (!rect || rect.width <= 0 || rect.height <= 0)
-      return false;
-
-    if (view.frameElement && !isVisibleElement(view.frameElement, requireViewport))
-      return false;
-
-    return !requireViewport || (rect.bottom > 0 && rect.right > 0 && rect.top < view.innerHeight && rect.left < view.innerWidth);
+    return !view.frameElement || isVisibleElement(view.frameElement, requireViewport);
   } catch (e) {
     return false;
   }
@@ -394,6 +393,77 @@ const makeControlsDraggable = controls => {
   if (globalThis.ResizeObserver) new ResizeObserver(fit).observe(panel);
 };
 
+// One-click diagnostic: the extension already holds every question's course
+// data and its resolved DOM, so it can export them together instead of the user
+// digging through DevTools. Used to explain a wrong or skipped answer.
+const buildAnswerReport = async () => {
+  const raw = [];
+
+  for (const url of componentUrls) {
+    try {
+      const res = await fetch(url);
+
+      if (res.ok)
+        raw.push(...await res.json());
+    } catch (e) {
+    }
+  }
+
+  const byId = new Map(questions.map(question => [question.id, question]));
+
+  return {
+    url: location.href,
+    title: document.title,
+    mode,
+    capturedAt: new Date().toISOString(),
+    componentCount: components.size,
+    questions: [...components.values()].map(component => {
+      const question = byId.get(component._id);
+
+      return {
+        id: component._id,
+        component: component._component,
+        resolved: Boolean(question),
+        questionType: question?.questionType ?? null,
+        skipped: question?.skip ?? null,
+        body: component.body,
+        items: (component._items || []).map(item => ({
+          text: item?.text ?? item?.question ?? item?.preText ?? null,
+          answer: item?.answer ?? null,
+          correct: item?._shouldBeSelected ?? item?._isCorrect ?? null,
+          options: (item?._options || []).map(option => ({ text: option?.text ?? null, correct: Boolean(option?._isCorrect) }))
+        })),
+        // What the page actually rendered, to catch reordered options.
+        domLabels: (question?.inputs || []).map(entry => entry?.label?.textContent?.trim() ?? null)
+      };
+    }),
+    raw
+  };
+};
+
+const downloadAnswerReport = async () => {
+  try {
+    const report = await buildAnswerReport();
+    const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+
+    link.href = url;
+    link.download = `netacad-answers-${Date.now()}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    return report.questions.length;
+  } catch (e) {
+    console.error('[netacad-solver] export failed', e);
+    return 0;
+  }
+};
+
+// Exposed for the test suite (and manual console use) to inspect the report.
+globalThis.__netacadSolverAnswerReport = buildAnswerReport;
+
 // Native disclosure keeps the status compact and provides keyboard interaction.
 const ensureModeBadge = () => {
   try {
@@ -503,6 +573,11 @@ const ensureModeBadge = () => {
           }
           #${MODE_CONTROLS_ID} .solver-select:hover { background: #5aaf3c; border-color: #4a902e; }
           #${MODE_CONTROLS_ID} .solver-select kbd { color: #274b19; border-color: #4a902e; background: #ffffff4d; }
+          #${MODE_CONTROLS_ID} .solver-export {
+            display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; min-height: 34px;
+            margin-top: 8px; padding: 6px 10px; border: 1px solid #c9d2d6; border-radius: 3px; background: #fff; color: #273139; font-weight: 600;
+          }
+          #${MODE_CONTROLS_ID} .solver-export:hover { border-color: #6abf4b; background: #f5f9f2; }
           #${MODE_CONTROLS_ID} .solver-close { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 3px; color: #59636b; }
           #${MODE_CONTROLS_ID} .solver-close:hover { background: #edf0f1; color: #273139; }
           #${MODE_CONTROLS_ID} :focus-visible { outline: 2px solid #1673a5; outline-offset: 3px; }
@@ -545,6 +620,7 @@ const ensureModeBadge = () => {
           </label>
           <footer class="solver-footer">
             <button type="button" class="solver-select" aria-label="Select answers" aria-keyshortcuts="Control+Shift+Y"><span>Select answers</span><span class="solver-shortcut" aria-hidden="true"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Y</kbd></span></button>
+            <button type="button" class="solver-export" aria-label="Export answers for diagnosis"><span>Export answers</span></button>
           </footer>
         </section>`;
       const closeControls = () => {
@@ -555,6 +631,9 @@ const ensureModeBadge = () => {
       controls.querySelector('.solver-select').addEventListener('click', () => {
         requestSolve();
         closeControls();
+      });
+      controls.querySelector('.solver-export').addEventListener('click', () => {
+        void downloadAnswerReport();
       });
       controls.querySelectorAll('button[data-mode]').forEach(button => {
         button.addEventListener('click', () => setMode(button.dataset.mode));
@@ -634,10 +713,19 @@ if (globalThis.chrome?.runtime?.onMessage) {
   });
 }
 
+// Parsing HTML is pure and the same item text is re-read on every question
+// refresh, so memoize it. ponytail: unbounded per page; bounded by the page's
+// distinct item strings, so no eviction needed.
+const textContentCache = new Map();
 const getTextContentOfText = htmlString => {
+  if (textContentCache.has(htmlString))
+    return textContentCache.get(htmlString);
+
   const parser = new DOMParser();
   const doc = parser.parseFromString(htmlString, 'text/html');
-  return doc.body.textContent;
+  const text = doc.body.textContent;
+  textContentCache.set(htmlString, text);
+  return text;
 };
 
 const setComponents = async url => {
@@ -647,16 +735,18 @@ const setComponents = async url => {
     if (!res.ok)
       return false;
 
-    let json = await res.json();
-    json = json
-      .filter(component => component._items)
-      .filter(component => !components.map(c => c._id).includes(component._id))
-      .map(component => {
-        component.body = getTextContentOfText(component.body);
-        return component;
-      });
-
-    components.push(...json);
+    const json = await res.json();
+    const previousSize = components.size;
+    for (const component of json) {
+      if (!component?._id || !component._items?.length || components.has(component._id))
+        continue;
+      component.body = getTextContentOfText(component.body);
+      components.set(component._id, component);
+    }
+    if (components.size !== previousSize) {
+      pendingQuestionTrees.add(document);
+      queueQuestionRefresh();
+    }
     return true;
   } catch (e) {
     return false;
@@ -664,7 +754,7 @@ const setComponents = async url => {
 };
 
 const loadComponents = async url => {
-  if (componentUrls.includes(url) || loadingComponentUrls.has(url))
+  if (componentUrls.has(url) || loadingComponentUrls.has(url))
     return false;
 
   loadingComponentUrls.add(url);
@@ -672,10 +762,8 @@ const loadComponents = async url => {
   try {
     const loaded = await setComponents(url);
 
-    if (loaded) {
-      componentUrls.push(url);
-      suspendMain();
-    }
+    if (loaded)
+      componentUrls.add(url);
 
     return loaded;
   } finally {
@@ -683,12 +771,17 @@ const loadComponents = async url => {
   }
 };
 
+let storedComponentKey;
 const setFinalExamComponentsFromStorage = async () => {
   if (!isExtensionContextValid())
     return;
 
   const serviceId = new URL(window.location).searchParams.get('id');
   const storageKey = `service-${serviceId}`;
+  if (storedComponentKey === storageKey)
+    return;
+  storedComponentKey = storageKey;
+
   const urlsArray = await new Promise(resolve => {
     try {
       chrome.storage.local.get(storageKey, storedValues => {
@@ -709,35 +802,37 @@ const setFinalExamComponentsFromStorage = async () => {
   }
 };
 
-const setQuestionSections = async () => {
-  let isAtLeaseOneSet = false;
-
-  const foundFromComponents = await findElementsByIdClassAsync(document, components);
-
-  for (const component of components) {
+const setQuestionSections = () => {
+  const seen = new Map();
+  for (const [element, component] of resolvedQuestionDivs) {
     try {
-      const data = foundFromComponents[component._id];
-
-      const questionDiv = data?.questionDiv && unwrapElementContent(data.questionDiv);
-      const questionElement = data?.questionElement;
-
-      if (!questionDiv)
+      if (!element.isConnected || !element.ownerDocument.defaultView) {
+        resolvedQuestionDivs.delete(element);
+        invalidateQuestionInputs(element);
         continue;
+      }
 
-      if (!component._items?.length)
+      const questionDiv = unwrapElementContent(element);
+      const owner = questionComponent(questionDiv);
+      if (seen.get(owner) === component)
         continue;
+      seen.set(owner, component);
 
       const firstItem = component._items[0] || {};
 
-      isAtLeaseOneSet = true;
       let questionType = 'basic';
 
       if (component._component === 'accordion') {
         questionType = 'accordion';
-      } else if (firstItem.text && firstItem._options) {
-        questionType = 'dropdownSelect';
       } else if (firstItem.question && firstItem.answer) {
         questionType = 'match';
+      } else if (firstItem.text && firstItem._options) {
+        questionType = 'dropdownSelect';
+      } else if (firstItem.text && typeof firstItem._shouldBeSelected === 'boolean') {
+        // A standard multiple-choice question. Check this before the renderer
+        // heuristics below: an option can legitimately carry an image/id and
+        // must still be answered instead of being skipped as another type.
+        questionType = 'basic';
       } else if (firstItem._graphic?.alt && firstItem._graphic?.src) {
         questionType = 'yesNo';
       } else if (firstItem.id && firstItem._options?.text) {
@@ -750,8 +845,9 @@ const setQuestionSections = async () => {
 
       questions.push({
         body: component.body,
+        componentElement: element,
         questionDiv,
-        questionElement,
+        questionElement: null,
         id: component._id,
         answersLength: component._items.length,
         questionType,
@@ -762,28 +858,62 @@ const setQuestionSections = async () => {
         console.error(e);
     }
   }
-
-  return isAtLeaseOneSet;
 };
 
-const findAnswerInputsBasic = (question) => {
-  const inputs = [];
+const optionText = value => String(value ?? '').replace(/\s+/g, ' ').trim();
+const optionCounterSuffix = /(?:,\s*|\s+)\d+\s+of\s+\d+(?:,\s*(?:not )?selected)?$/i;
+const basicInputsCache = new WeakMap();
+const basicHighlights = new WeakMap();
 
-  for (let i = 0; i < question.answersLength; i++) {
-    const div = deepHtmlFindByTextContentPart(question.questionDiv, question.items[i].text);
-    const input = deepHtmlSearch(question.questionDiv, `#${CSS.escape(question.id)}-${i}-input`);
-    const label = deepHtmlSearch(question.questionDiv, `#${CSS.escape(question.id)}-${i}-label`);
+const findAnswerInputsBasic = ({ questionDiv, items }) => {
+  const cached = basicInputsCache.get(questionDiv);
+  if (cached?.items === items)
+    return cached.inputs;
 
-    inputs.push({
-      input: input,
-      label: label,
-      div: div
-    });
+  const expected = items.map(item => optionText(getTextContentOfText(item?.text || '') || item?._graphic?.alt));
+  const expectedTexts = new Set(expected);
+  const elements = deepHtmlSearchAll(questionDiv, 'label, input[type="radio"], input[type="checkbox"]');
+  const controls = new Set(elements.filter(element => element.tagName === 'INPUT'));
+  const labelsByText = new Map();
+  const textByInput = new Map();
 
-    if (inputs.length === question.answersLength) {
-      return inputs;
+  for (const label of elements) {
+    if (label.tagName !== 'LABEL')
+      continue;
+    const input = label.control || label.closest('[role="radio"], [role="checkbox"]')?.querySelector('input')
+      || (label.id.endsWith('-label') && label.getRootNode().getElementById?.(`${label.id.slice(0, -6)}-input`));
+    if (!controls.has(input))
+      continue;
+
+    let text = label.textContent.trimEnd();
+    const counter = label.lastElementChild;
+    if (counter?.matches('.sr-only, .visually-hidden, .screen-reader-only')) {
+      const suffix = counter.textContent.trimEnd();
+      if (text.endsWith(suffix) && optionCounterSuffix.test(` ${suffix.trimStart()}`))
+        text = text.slice(0, -suffix.length);
     }
+    text = optionText(text) || optionText(label.querySelector('img')?.alt);
+    if (!expectedTexts.has(text))
+      text = text.replace(optionCounterSuffix, '').trimEnd();
+    if (!text || !expectedTexts.has(text))
+      continue;
+
+    const previousText = textByInput.get(input);
+    if (previousText && previousText !== text) {
+      labelsByText.set(previousText, null);
+      labelsByText.set(text, null);
+    } else if (labelsByText.has(text) && labelsByText.get(text)?.input !== input) {
+      labelsByText.set(text, null);
+    } else {
+      labelsByText.set(text, { input, label });
+    }
+    textByInput.set(input, text);
   }
+
+  const duplicated = new Set(expected.filter((text, index) => expected.indexOf(text) !== index));
+  const inputs = expected.map(text => (duplicated.has(text) ? null : labelsByText.get(text) || null));
+  basicInputsCache.set(questionDiv, { items, inputs });
+  return inputs;
 };
 
 const findAnswerInputsMatch = (document, answersLength, buttons = []) => {
@@ -800,25 +930,178 @@ const findAnswerInputsMatch = (document, answersLength, buttons = []) => {
   }
 };
 
+// Finding the element that renders a question's body walks the question's
+// whole subtree comparing textContent, which is the hot path when a page loads
+// many questions. Cache it per question element; recompute only when the body
+// changes or the element left the DOM (SPA re-render).
+const questionElementCache = new WeakMap();
+const findQuestionElement = (questionDiv, body) => {
+  const cached = questionElementCache.get(questionDiv);
+
+  if (cached && cached.body === body && cached.element?.isConnected)
+    return cached.element;
+
+  const element = deepHtmlFindByTextContent(questionDiv, body);
+  questionElementCache.set(questionDiv, { body, element });
+  return element;
+};
+
+// Rendered answer text is often wrapped in elements whose visible label is the
+// only reliable handle. Find a control/label whose text matches it.
+const findClickableByText = (scope, text) => {
+  const target = normalizeElementText(getTextContentOfText(String(text || '')));
+
+  if (!target)
+    return null;
+
+  const selector = 'button, label, a, [role="button"], [role="radio"], [role="option"], '
+    + '[role="checkbox"], input[type="radio"], input[type="checkbox"], li, td, '
+    + '[class*="option" i], [class*="answer" i]';
+  let elements = [];
+
+  try {
+    elements = deepHtmlSearchAll(scope, selector);
+  } catch (e) {
+  }
+
+  return elements.find(element => normalizeElementText(element.textContent) === target)
+    || elements.find(element => normalizeElementText(element.textContent).includes(target))
+    || deepHtmlFindByTextContent(scope, getTextContentOfText(String(text || '')).trim())
+    || null;
+};
+
+// Fill-in-the-blank / table dropdown rows name their correct option in the
+// course data, so they are answered exactly like per-row matching dropdowns.
+const setInlineDropdownQuestion = question => {
+  const rows = [];
+  const usedScopes = new Set();
+  let buttons = [];
+
+  try {
+    buttons = deepHtmlSearchAll(question.questionDiv, `${DROPDOWN_BUTTON_SELECTOR}, select`);
+  } catch (e) {
+  }
+
+  question.items.forEach((item, index) => {
+    const answer = (item._options || []).find(option => option._isCorrect);
+
+    if (!answer)
+      return;
+
+    const labelText = item.text || item.preText;
+    const title = labelText ? findMatchingTitle(question.questionDiv, labelText) : null;
+    const scope = (title && findMatchingRowScope(title, question.questionDiv)) || buttons[index] || null;
+
+    if (!scope || scope === question.questionDiv || usedScopes.has(scope))
+      return;
+
+    usedScopes.add(scope);
+    rows.push({ title: title || scope, scope, answerText: matchLabelFromHtml(answer.text) });
+  });
+
+  if (rows.length !== question.items.length)
+    return false;
+
+  questions.push({
+    componentElement: question.componentElement,
+    id: question.id,
+    questionDiv: question.questionDiv,
+    questionElement: rows[0].title,
+    questionType: 'matchingDropdown',
+    rows,
+    inputs: []
+  });
+  return true;
+};
+
+// Closed yes/no (or image-choice) activity: only act when the data names one
+// correct item, and only if a matching control is actually rendered.
+const setTextOptionQuestion = question => {
+  const correct = question.items.filter(item => item._shouldBeSelected ?? item._isCorrect);
+
+  if (correct.length !== 1)
+    return false;
+
+  const target = findClickableByText(question.questionDiv, correct[0].text || correct[0]._graphic?.alt);
+
+  if (!target)
+    return false;
+
+  questions.push({
+    componentElement: question.componentElement,
+    id: question.id,
+    questionDiv: question.questionDiv,
+    questionElement: target,
+    questionType: 'textOption',
+    inputs: [target],
+    items: question.items
+  });
+  return true;
+};
+
+// Open-text prompt: enter the expected answer only when the course data has a
+// single unambiguous one.
+const setOpenTextQuestion = question => {
+  const answers = question.items.map(item => item?._options?.text).filter(Boolean);
+
+  if (answers.length !== 1)
+    return false;
+
+  let input = null;
+
+  try {
+    input = deepHtmlSearchAll(question.questionDiv, 'input[type="text"], input:not([type]), textarea')[0] || null;
+  } catch (e) {
+  }
+
+  if (!input)
+    return false;
+
+  questions.push({
+    componentElement: question.componentElement,
+    id: question.id,
+    questionDiv: question.questionDiv,
+    questionElement: input,
+    questionType: 'openText',
+    inputs: [{ input, value: getTextContentOfText(String(answers[0])).trim() }]
+  });
+  return true;
+};
+
 const setQuestionElements = () => {
-  questions.map(question => {
+  questions.forEach(question => {
     try {
       if (question.questionType === 'basic') {
-        if (!question.items[0]?.text || question.items.length !== question.answersLength) {
+        if (!question.items.some(item => item?.text || item?._graphic?.alt)) {
           question.skip = true;
           return;
         }
 
-        question.questionElement = deepHtmlFindByTextContent(question.questionDiv, question.body);
-        question.items = question.items.map(item => ({...item, text: getTextContentOfText(String(item.text || '').trim())}));
-        question.inputs = findAnswerInputsBasic(question) || [];
+        question.questionElement = findQuestionElement(question.questionDiv, question.body);
+        question.inputs = findAnswerInputsBasic(question);
       } else if (question.questionType === 'match') {
-        question.questionElement = deepHtmlFindByTextContent(question.questionDiv, question.body);
-        question.inputs = findAnswerInputsMatch(question.questionDiv, question.answersLength) || [];
+        question.questionElement = findQuestionElement(question.questionDiv, question.body);
+        // Real objectMatching widgets often render one dropdown per pair.
+        const renderedAsDropdown = setMatchingPairsQuestion(question);
+
+        if (renderedAsDropdown) {
+          question.skip = true;
+        } else {
+          question.inputs = findAnswerInputsMatch(question.questionDiv, question.answersLength) || [];
+        }
       } else if (question.questionType === 'dropdownSelect') {
         setDropdownSelectQuestions(question);
         question.skip = true;
-      } else if (['yesNo', 'openTextInput', 'fillBlanks', 'tableDropdown'].includes(question.questionType)) {
+      } else if (['fillBlanks', 'tableDropdown'].includes(question.questionType)) {
+        // Each blank/row names its correct option in the course data, so it can
+        // be answered like a per-row dropdown without guessing.
+        setInlineDropdownQuestion(question);
+        question.skip = true;
+      } else if (question.questionType === 'yesNo') {
+        setTextOptionQuestion(question);
+        question.skip = true;
+      } else if (question.questionType === 'openTextInput') {
+        setOpenTextQuestion(question);
         question.skip = true;
       } else if (question.questionType === 'accordion') {
         setAccordionQuestions(question);
@@ -830,12 +1113,15 @@ const setQuestionElements = () => {
       if (!isExtensionContextInvalidatedError(e))
         console.error(e);
     }
-
-    return question;
   });
 };
 
 const setDropdownSelectQuestions = question => {
+  // Prefer the matching-row path: it covers the lit renderer (title rows +
+  // per-row dropdown) as well as the legacy [index]/#dropdown__item-id markup.
+  if (setMatchingDropdownQuestion(question))
+    return;
+
   question.items.forEach((item, i) => {
     const questionDiv = deepHtmlSearch(question.questionDiv, `[index="${i}"]`, true);
 
@@ -848,6 +1134,9 @@ const setDropdownSelectQuestions = question => {
       if (option._isCorrect) {
         const optionElement = deepHtmlSearch(questionDiv, `[id="dropdown__item-index-${index}"]`, true);
 
+        if (!optionElement)
+          return;
+
         questions.push({
           questionDiv,
           questionElement,
@@ -858,6 +1147,255 @@ const setDropdownSelectQuestions = question => {
       }
     }
   });
+};
+
+// Matching questions render one row per item: a .matching__item-title plus a
+// custom dropdown (.dropdown__btn -> .dropdown__list > .dropdown__item). The
+// correct option only lives in the course data, so answering a row means
+// opening its list and clicking the option that matches _options[_isCorrect].text.
+// Some renderers keep the list mounted but hidden, so a hidden option in the
+// row is still clicked if the list never becomes visible.
+const DROPDOWN_BUTTON_SELECTOR = '.dropdown__btn, .js-dropdown-btn';
+const DROPDOWN_OPTION_SELECTOR = '.dropdown__item, .js-dropdown-list-item';
+const DROPDOWN_INNER_SELECTOR = '.dropdown__item-inner, .js-dropdown-list-item-inner, [role="option"]';
+const MATCHING_TITLE_SELECTOR = [
+  '.matching__item-title_inner',
+  '.matching__item-title',
+  '.matching-item__title_inner',
+  '.matching-item__title',
+].join(', ');
+
+// Answered-option labels carry a ", 1 of 3" style counter; drop it before
+// comparing against the component's answer text.
+const matchLabel = value => normalizeElementText(String(value || '').replace(/,\s*\d+\s*of\s*\d+.*$/i, ''));
+const matchLabelFromHtml = html => matchLabel(getTextContentOfText(String(html || '')));
+
+const findMatchingTitle = (scope, text) => {
+  const target = matchLabelFromHtml(text);
+
+  if (!target)
+    return null;
+
+  let titles = [];
+
+  try {
+    titles = deepHtmlSearchAll(scope, MATCHING_TITLE_SELECTOR);
+  } catch (e) {
+  }
+
+  return titles.find(title => matchLabel(title.textContent) === target)
+    || titles.find(title => matchLabel(title.textContent).includes(target))
+    || deepHtmlFindByTextContent(scope, getTextContentOfText(String(text || '')).trim())
+    || null;
+};
+
+// The row is the closest ancestor that owns this title and a dropdown.
+// Options live in the row's own light DOM, its shadow root, or (some renderers)
+// a portal further up the tree, so this query has to pierce shadow roots.
+const rowSearch = (node, selector) => {
+  if (!node?.querySelector)
+    return null;
+
+  try {
+    return node.querySelector(selector)
+      || node.shadowRoot?.querySelector(selector)
+      || deepHtmlSearchAll(node, selector)[0]
+      || null;
+  } catch (e) {
+    return null;
+  }
+};
+
+const findMatchingRowScope = (element, questionScope) => {
+  // Options only exist while a list is open, so presence of the dropdown
+  // control alone identifies the row.
+  for (let node = element; node && node !== questionScope; node = node.parentNode || node.host) {
+    if (rowSearch(node, `${DROPDOWN_BUTTON_SELECTOR}, ${DROPDOWN_OPTION_SELECTOR}, select`))
+      return node;
+  }
+
+  return null;
+};
+
+const setMatchingDropdownQuestion = question => {
+  const rows = [];
+  const scopes = new Set();
+
+  for (const item of question.items) {
+    const answer = (item._options || []).find(option => option._isCorrect);
+
+    if (!answer)
+      continue;
+
+    const title = findMatchingTitle(question.questionDiv, item.text);
+    const scope = title && findMatchingRowScope(title, question.questionDiv);
+
+    // A shared scope means this is not a per-row dropdown renderer; leave it
+    // alone rather than open the same list twice.
+    if (!scope || scope === question.questionDiv || scopes.has(scope))
+      continue;
+
+    scopes.add(scope);
+    rows.push({ title, scope, answerText: matchLabelFromHtml(answer.text) });
+  }
+
+  if (rows.length !== question.items.length)
+    return false;
+
+  // One question for the whole widget: rows are answered together and the
+  // component counts as solved only once every row is filled.
+  questions.push({
+    componentElement: question.componentElement,
+    id: question.id,
+    questionDiv: question.questionDiv,
+    questionElement: rows[0].title,
+    questionType: 'matchingDropdown',
+    rows,
+    inputs: []
+  });
+  return true;
+};
+
+// objectMatching data names each pair as { question, answer } (no _options).
+// When the renderer draws one dropdown per pair, answer it like a matching row;
+// otherwise the caller falls back to the legacy two-[data-id] pair widget.
+const setMatchingPairsQuestion = question => {
+  const rows = [];
+  const scopes = new Set();
+
+  for (const item of question.items) {
+    const answerText = matchLabelFromHtml(item.answer);
+    const title = findMatchingTitle(question.questionDiv, item.question);
+    const scope = title && findMatchingRowScope(title, question.questionDiv);
+
+    if (!answerText || !scope || scope === question.questionDiv || scopes.has(scope))
+      return false;
+
+    scopes.add(scope);
+    rows.push({ title, scope, answerText });
+  }
+
+  if (rows.length !== question.items.length || !rows.length)
+    return false;
+
+  questions.push({
+    componentElement: question.componentElement,
+    id: question.id,
+    questionDiv: question.questionDiv,
+    questionElement: rows[0].title,
+    questionType: 'matchingDropdown',
+    rows,
+    inputs: []
+  });
+  return true;
+};
+
+const dropdownOptions = scope => {
+  try {
+    return deepHtmlSearchAll(scope, DROPDOWN_OPTION_SELECTOR) || [];
+  } catch (e) {
+    return [];
+  }
+};
+
+const findDropdownOption = (scope, answerText, { includeHidden = false } = {}) => {
+  const doc = scope.ownerDocument || document;
+  const scopes = scope === doc ? [doc] : [scope, doc];
+  const options = scopes.flatMap((candidate, index) => dropdownOptions(candidate)
+    .filter(option => option && (isVisibleElement(option, false)
+      || (includeHidden && index === 0))));
+
+  return options.find(option => matchLabel(option.textContent) === answerText)
+    || options.find(option => matchLabel(option.textContent).startsWith(answerText))
+    || null;
+};
+
+// ponytail: 1.5s poll for the opened list to render; slower renderers need a
+// MutationObserver instead.
+const waitForDropdownOption = async (scope, answerText) => {
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const option = findDropdownOption(scope, answerText);
+
+    if (option)
+      return option;
+
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+
+  // Some renderers keep the list mounted but hidden and select on a direct
+  // option click; accept the row's hidden option as a last resort.
+  return findDropdownOption(scope, answerText, { includeHidden: true });
+};
+
+const selectMatchingDropdownRow = async row => {
+  const { scope, answerText } = row;
+
+  if (!answerText || !scope?.isConnected)
+    return { answered: false, clicked: false };
+
+  const button = rowSearch(scope, DROPDOWN_BUTTON_SELECTOR);
+  const select = button ? null : rowSearch(scope, 'select');
+
+  if (select) {
+    const option = [...select.options].find(candidate => matchLabel(candidate.textContent) === answerText);
+
+    if (!option)
+      return { answered: false, clicked: false };
+
+    if (select.value === option.value)
+      return { answered: true, clicked: false };
+
+    select.value = option.value;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    return { answered: true, clicked: true };
+  }
+
+  if (!button)
+    return { answered: false, clicked: false };
+
+  // Never reopen a row that already shows the correct answer.
+  if (matchLabel(button.textContent) === answerText)
+    return { answered: true, clicked: false };
+
+  if (!clickAnswer(button))
+    return { answered: false, clicked: false };
+
+  const option = await waitForDropdownOption(scope, answerText);
+
+  if (!option)
+    return { answered: false, clicked: false };
+
+  // The inner element is what a person clicks; the click still bubbles to the
+  // option row's own handler.
+  if (!clickAnswer(option.querySelector?.(DROPDOWN_INNER_SELECTOR) || option))
+    return { answered: false, clicked: false };
+
+  if (row.title?.isConnected)
+    highlightElement(row.title);
+
+  return { answered: true, clicked: true };
+};
+
+const selectMatchingDropdownAnswers = async question => {
+  let selected = 0;
+  let answered = 0;
+
+  for (const row of question.rows) {
+    if (!row?.title?.isConnected)
+      continue;
+
+    const result = await selectMatchingDropdownRow(row);
+
+    if (result.clicked)
+      selected++;
+
+    if (result.answered)
+      answered++;
+  }
+
+  // A half-filled widget cannot be submitted: report 0 so the next refresh
+  // retries instead of submitting (already-answered rows are skipped).
+  return answered === question.rows.length ? selected : null;
 };
 
 // Accordion headers are not always <button>: depending on the renderer they can
@@ -927,43 +1465,25 @@ const setAccordionQuestions = question => {
   });
 };
 
-const getBasicAnswerInput = (question, component, index) => {
-  const answerInput = question.inputs[index];
-  let {input, label, div} = answerInput;
+const isCorrectItem = item => (item?._shouldBeSelected ?? item?._isCorrect) === true;
 
-  if (!input || !label) {
-    const expectedText = question.items?.[index]?.text ?? component._items[index].text;
-
-    if (div?.querySelectorAll) {
-      label = [...div.querySelectorAll('label')]
-        .find(element => element.textContent.includes(expectedText));
-    }
-
-    input = label?.getAttribute('for')
-      ? div.querySelector(`[id="${label.getAttribute('for')}"]`)
-      : null;
+const clearBasicHighlights = (scope, retained = new Set()) => {
+  for (const label of basicHighlights.get(scope) || []) {
+    if (!retained.has(label)) label.classList.remove(HIGHLIGHT_CLASS);
   }
-
-  answerInput.input = input;
-  answerInput.label = label;
-
-  return {input, label};
+  if (retained.size) basicHighlights.set(scope, retained);
+  else basicHighlights.delete(scope);
 };
 
 const highlightBasicAnswers = question => {
-  const component = components.find(c => c._id === question.id);
-
-  if (!component)
-    return;
-
-  for (let index = 0; index < question.inputs.length; index++) {
-    if (!(component._items[index]?._shouldBeSelected ?? component._items[index]?._isCorrect))
-      continue;
-
-    const {input, label} = getBasicAnswerInput(question, component, index);
-
-    highlightElement(label || input);
-  }
+  const labels = new Set();
+  question.inputs.forEach((entry, index) => {
+    if (entry && isCorrectItem(question.items[index])) {
+      labels.add(entry.label);
+      highlightElement(entry.label);
+    }
+  });
+  clearBasicHighlights(question.questionDiv, labels);
 };
 
 const highlightMatchAnswers = question => {
@@ -984,6 +1504,13 @@ const highlightDropdownAnswer = question => {
     highlightElement(option);
 };
 
+const highlightMatchingDropdownAnswers = question => {
+  (question.rows || []).forEach((row, index) => {
+    // Colour the row title; the chosen option is highlighted when it is clicked.
+    highlightElement(row.title, { accentIndex: index });
+  });
+};
+
 const highlightQuestion = question => {
   if (!question || question.skip)
     return false;
@@ -993,6 +1520,12 @@ const highlightQuestion = question => {
       highlightBasicAnswers(question);
     } else if (question.questionType === 'match') {
       highlightMatchAnswers(question);
+    } else if (question.questionType === 'matchingDropdown') {
+      highlightMatchingDropdownAnswers(question);
+    } else if (question.questionType === 'textOption') {
+      question.inputs.forEach(element => highlightElement(element));
+    } else if (question.questionType === 'openText') {
+      question.inputs.forEach(({ input }) => highlightElement(input));
     } else if (question.questionType === 'dropdownSelect') {
       highlightDropdownAnswer(question);
     } else {
@@ -1018,10 +1551,7 @@ const highlightQuestion = question => {
 // after selecting — see the brutal section below.
 // ---------------------------------------------------------------------------
 
-// A question that has already been filled is never filled again, so pressing
-// the hotkey twice cannot toggle answers back off. Auto-refreshes triggered by
-// our own DOM changes never solve (they pass solve: false), so a
-// select -> re-render -> select loop is not possible.
+// Non-native widgets may not expose a readable selection after their clicks.
 const autoSolvedQuestions = new WeakSet();
 
 const clickAnswer = element => {
@@ -1036,32 +1566,35 @@ const clickAnswer = element => {
   }
 };
 
+const basicSelectionMatches = (question, inputs) => inputs.every((entry, index) =>
+  entry?.input.isConnected && entry.input.checked === isCorrectItem(question.items[index]));
+
 const selectBasicAnswers = question => {
-  const component = components.find(c => c._id === question.id);
+  const { inputs, items } = question;
+  if (!items.some(isCorrectItem) || inputs.some(entry => !entry?.input.isConnected))
+    return null;
 
-  if (!component)
-    return 0;
-
-  let selected = 0;
-
-  for (let index = 0; index < question.inputs.length; index++) {
-    if (!(component._items[index]?._shouldBeSelected ?? component._items[index]?._isCorrect))
-      continue;
-
-    const {input, label} = getBasicAnswerInput(question, component, index);
-
-    // Never toggle an already-correct answer back off.
-    if (input?.checked)
-      continue;
-
-    if (clickAnswer(input || label))
-      selected++;
+  const deselect = [];
+  const select = [];
+  inputs.forEach(({ input }, index) => {
+    const correct = isCorrectItem(items[index]);
+    if (correct && !input.checked) select.push(input);
+    if (!correct && input.checked && input.type === 'checkbox') deselect.push(input);
+  });
+  const changes = [...deselect, ...select];
+  if (changes.some(input => input.matches(':disabled, [aria-disabled="true"]')))
+    return null;
+  for (const input of changes) {
+    if (!input.isConnected || !clickAnswer(input)) return null;
   }
 
-  return selected;
+  return basicSelectionMatches(question, inputs) ? changes.length : null;
 };
 
 const selectMatchPairs = question => {
+  if (question.inputs.length !== question.answersLength || question.inputs.some(pair => !Array.isArray(pair) || pair.length !== 2))
+    return null;
+
   let paired = 0;
 
   question.inputs.forEach(pair => {
@@ -1075,162 +1608,235 @@ const selectMatchPairs = question => {
       paired++;
   });
 
-  return paired;
+  return paired === question.answersLength ? paired : null;
 };
 
-const autoSolveQuestion = question => {
-  if (!question || question.skip || autoSolvedQuestions.has(questionComponent(question.questionDiv)))
+const selectTextOptions = question => {
+  let selected = 0;
+
+  for (const element of question.inputs) {
+    // Never toggle an already-chosen option back off.
+    if (element?.checked || element?.getAttribute?.('aria-checked') === 'true')
+      continue;
+
+    if (!clickAnswer(element)) return null;
+    selected++;
+  }
+
+  return selected;
+};
+
+const fillOpenText = question => {
+  let filled = 0;
+
+  for (const { input, value } of question.inputs) {
+    if (!input?.isConnected || input.disabled || input.readOnly || !value)
+      return null;
+    if (input.value === value)
+      continue;
+
+    const view = input.ownerDocument?.defaultView;
+
+    try {
+      const proto = input.tagName === 'TEXTAREA' ? view.HTMLTextAreaElement.prototype : view.HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, 'value').set.call(input, value);
+      input.dispatchEvent(new view.Event('input', { bubbles: true }));
+      input.dispatchEvent(new view.Event('change', { bubbles: true }));
+      filled++;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  return filled;
+};
+
+const autoSolveQuestion = async question => {
+  if (autoSolvedQuestions.has(question.questionDiv))
     return 0;
 
   try {
-    const selected = question.questionType === 'basic'
-      ? selectBasicAnswers(question)
-      : question.questionType === 'match'
-        ? selectMatchPairs(question)
-        : 0;
+    if (question.questionType === 'basic') return selectBasicAnswers(question);
 
-    if (selected)
-      autoSolvedQuestions.add(questionComponent(question.questionDiv));
+    let selected = null;
+    if (question.questionType === 'match') selected = selectMatchPairs(question);
+    if (question.questionType === 'matchingDropdown') selected = await selectMatchingDropdownAnswers(question);
+    if (question.questionType === 'textOption') selected = selectTextOptions(question);
+    if (question.questionType === 'openText') selected = fillOpenText(question);
+    if (selected !== null)
+      autoSolvedQuestions.add(question.questionDiv);
 
     return selected;
   } catch (e) {
     if (!isExtensionContextInvalidatedError(e))
       console.error(e);
 
-    return 0;
+    return null;
   }
 };
 
 const questionComponent = scope => scope?.closest?.('.component') || scope?.querySelector?.('.component')
   || scope?.host?.closest?.('.component') || scope;
 
-const autoSolveVisibleQuestions = () => {
-  let selected = 0;
-  let considered = 0;
-  const visible = [];
+const autoSolveVisibleQuestions = async visible => {
+  const solved = [];
 
-  questions.forEach(question => {
-    if (!isObjectReference(question?.questionDiv) || question.skip)
-      return;
-
+  for (const question of visible) {
     if (question.questionDiv.isConnected === false || questionComponent(question.questionDiv).classList?.contains('is-complete'))
-      return;
+      continue;
 
-    if (question.questionType === 'basic' && (!question.inputs?.length
-      || !question.items?.some(item => item._shouldBeSelected ?? item._isCorrect)))
-      return;
+    if (await autoSolveQuestion(question) !== null) solved.push(question);
+  }
 
-    if (!isVisibleElement(question.questionElement || question.questionDiv))
-      return;
-
-    considered++;
-    visible.push(question);
-    selected += autoSolveQuestion(question);
-  });
-
-  return { selected, considered, visible };
+  return solved;
 };
 
 // ---------------------------------------------------------------------------
 // Brutal mode
 //
-// Selects the correct answers AND clicks submit on its own, as soon as a
-// solvable question is visible. Switching to brutal also submits on demand
-// (brutalForceSubmit), even when the answers were already selected.
-// Guards: continuous runs only submit on a pass that selected new answers,
-// and submits are debounced, so repeat runs, polls and DOM churn cannot
-// double-submit.
+// Wait for submission without holding up subsequent question refreshes.
 // ---------------------------------------------------------------------------
 
-const findSubmitButton = (scope = document, enabledOnly = true, questionScope) => {
-  const owners = new Set();
-  for (let node = questionScope; node; node = node.parentNode || node.host) owners.add(node);
-  const matches = deepHtmlSearchAll(scope, 'button, input[type="submit"], input[type="button"], a[href], [role="button"]').filter(element => {
-    if (!isVisibleElement(element, false) || (enabledOnly && element.matches(':disabled, [aria-disabled="true"]')))
-      return false;
-    if (questionScope) {
-      let node = element;
-      let foreignOwner = false;
-      while (node && !owners.has(node)) {
-        foreignOwner ||= Boolean(node.matches?.('.component, form'));
-        node = node.parentNode || node.host;
-      }
-      if (!node || (foreignOwner && node !== questionScope)) return false;
-    }
-    return [element.textContent, element.value, element.getAttribute('aria-label')].some(value => {
-      const text = normalizeElementText(value);
-      return text === 'submit' || text.startsWith('submit ');
+const submitCandidates = new WeakMap();
+const pendingSubmissions = new WeakMap();
+const submittedButtons = new WeakSet();
+const SUBMITTED_QUESTION_ATTR = 'data-netacad-solver-submitted';
+// The top document and its same-origin frame can both see the same question.
+const submissionElement = question => {
+  const owner = questionComponent(question.questionDiv);
+  return owner.classList?.contains(question.id) ? owner : question.componentElement;
+};
+const wasSubmitted = question => question.componentElement
+  && submissionElement(question).getAttribute(SUBMITTED_QUESTION_ATTR) === question.id;
+const isSubmitDisabled = button => button.matches(':disabled, [aria-disabled="true"]');
+
+const findSubmitButton = (scope, owners) => {
+  let cached = submitCandidates.get(scope);
+  if (cached?.version !== submitCandidateVersion) {
+    const buttons = deepHtmlSearchAll(scope, 'button, input[type="submit"], input[type="button"], a[href], [role="button"]').filter(element => {
+      return [element.textContent, element.value, element.getAttribute('aria-label')].some(value => {
+        const text = normalizeElementText(value);
+        return text === 'submit' || text.startsWith('submit ');
+      });
     });
-  });
-  return matches.find(element => isVisibleElement(element)) || matches[0] || null;
+    cached = { version: submitCandidateVersion, buttons };
+    submitCandidates.set(scope, cached);
+  }
+
+  let disabled;
+  for (const button of cached.buttons) {
+    let node = button;
+    for (; node && !owners.has(node); node = node.parentNode || node.host) {
+      if (node.matches?.('.component, form')) break;
+    }
+    if (!owners.has(node) || !button.isConnected || !isVisibleElement(button, false)) continue;
+    if (!isSubmitDisabled(button)) return button;
+    disabled ??= button;
+  }
+  return disabled;
 };
 
-const SUBMIT_DEBOUNCE = 400;
-const submitTimes = new WeakMap();
-const submittedButtons = new WeakSet();
-
-const submitAnswers = async (scope = document, once = false, signal, { force = false } = {}) => {
-  scope = questionComponent(scope);
-  const originalScope = scope;
-  const doc = scope.ownerDocument || scope;
-  const title = doc.title;
-  // Submit may be a sibling of the question, including across shadow roots.
-  // Stop before the page body; never borrow another component or form's control.
-  while (!findSubmitButton(scope, false, originalScope)) {
-    const parent = scope.parentNode || scope.host;
-    if (!parent || parent === doc.body || parent === doc.documentElement || parent === doc) break;
-    scope = parent;
+const findQuestionSubmit = (owner, owners, once) => {
+  const doc = owner.ownerDocument;
+  // A Submit control may be a sibling, including across shadow roots.
+  for (let scope = owner; scope && scope !== doc.body && scope !== doc;
+    scope = scope.parentNode || scope.host) {
+    const button = findSubmitButton(scope, owners);
+    if (button) return button;
   }
-  if (!once && !originalScope.matches?.('.component') && !findSubmitButton(scope, false, originalScope)) scope = doc;
+  if (!once && !owner.matches?.('.component')) return findSubmitButton(doc, owners);
+};
 
-  // ponytail: wait up to 5s for renderer validation; slower renderers need an event-based adapter.
-  for (let attempt = 0; attempt <= 100; attempt++) {
+const questionAncestors = owner => {
+  const owners = new Set();
+  for (let node = owner; node; node = node.parentNode || node.host) owners.add(node);
+  return owners;
+};
+
+const isReadyForSubmit = question => question.questionType === 'basic'
+  ? question.items.some(isCorrectItem) && basicSelectionMatches(question, findAnswerInputsBasic(question))
+  : autoSolvedQuestions.has(question.questionDiv);
+
+const questionsSharingSubmit = (button, owner, once) => {
+  if (questionAncestors(button).has(owner)) return [];
+
+  return questions.filter(question => {
+    if (question.skip || !question.questionDiv.isConnected || question.questionType === 'dropdownSelect') return false;
+    const other = questionComponent(question.questionDiv);
+    if (other === owner || other.ownerDocument !== owner.ownerDocument || other.classList?.contains('is-complete')) return false;
+    if (question.questionType === 'basic' && !question.items.some(isCorrectItem)) return false;
+
+    return isVisibleElement(question.questionElement || question.questionDiv, false)
+      && findQuestionSubmit(other, questionAncestors(other), once) === button;
+  });
+};
+
+const submitAnswers = async (question, { once = false, signal, force = false, submitted = new Set() } = {}) => {
+  const owner = questionComponent(question.questionDiv);
+  const doc = owner.ownerDocument;
+  const title = doc.title;
+  const url = doc.URL;
+  const owners = questionAncestors(owner);
+  let button;
+
+  // Automatic runs retry on renderer mutations. Checklist calls can await validation.
+  const maxAttempts = once || force ? 100 : 0;
+  for (let attempt = 0; attempt <= maxAttempts; attempt++) {
     if (attempt) await new Promise(resolve => setTimeout(resolve, 50));
-    if (originalScope.classList?.contains('is-complete')) return false;
     const controls = getTabControls();
-    if (signal?.aborted || !originalScope.isConnected || doc.title !== title
+    if (signal?.aborted || !owner.isConnected || !doc.defaultView || doc.title !== title || doc.URL !== url
+      || owner.classList?.contains('is-complete') || (!force && wasSubmitted(question))
+      || !question.componentElement.classList.contains(question.id)
       || (!once && ((controls?.dataset.mode || mode) !== 'brutal'
         || (controls?.dataset.checklistRunning && !force))))
       return false;
 
-    const submit = findSubmitButton(scope, true, originalScope);
-    if (submit) {
-      const now = Date.now();
-      if ((once && submittedButtons.has(submit)) || now - (submitTimes.get(submit) || 0) < SUBMIT_DEBOUNCE
-        || !clickAnswer(submit)) return false;
-      submittedButtons.add(submit);
-      submitTimes.set(submit, now);
+    button = findQuestionSubmit(owner, owners, once);
+    if (button && (submitted.has(button) || (once && submittedButtons.has(button))))
+      return false;
+
+    if (button && !isSubmitDisabled(button)) {
+      const anchor = question.questionElement?.isConnected ? question.questionElement : question.questionDiv;
+      if (!isVisibleElement(anchor, false) || !isReadyForSubmit(question)) return false;
+      const shared = questionsSharingSubmit(button, owner, once);
+      if (shared.some(other => !isReadyForSubmit(other))) return false;
+      if (!clickAnswer(button)) return false;
+      submitted.add(button);
+      submittedButtons.add(button);
+      for (const answered of [question, ...shared])
+        submissionElement(answered).setAttribute(SUBMITTED_QUESTION_ATTR, answered.id);
       console.debug('[netacad-solver] brutal: submit clicked');
       return true;
     }
+
+    if (attempt >= 20 && !button) return false;
   }
-  console.warn('[netacad-solver] brutal: no enabled "Submit" button found on this page');
+
+  if (maxAttempts && button)
+    console.warn('[netacad-solver] brutal: "Submit" never enabled; the answer was not accepted');
+
   return false;
 };
 
-const highlightVisibleQuestions = () => {
-  let highlightedCount = 0;
-
-  questions.forEach(question => {
-    if (!isObjectReference(question?.questionDiv) || question.skip)
-      return;
-
-    const visibilityTarget = question.questionElement || question.questionDiv;
-
-    if (question.questionDiv.isConnected === false || !isVisibleElement(visibilityTarget))
-      return;
-
-    if (highlightQuestion(question))
-      highlightedCount++;
-  });
-
-  return highlightedCount;
+const queueSubmissions = (solved, force) => {
+  const submitted = new Set();
+  for (const question of solved) {
+    const owner = questionComponent(question.questionDiv);
+    if ((!force && wasSubmitted(question)) || pendingSubmissions.get(owner)?.id === question.id) continue;
+    pendingSubmissions.set(owner, question);
+    void submitAnswers(question, { force, submitted }).catch(error => {
+      if (!isExtensionContextInvalidatedError(error)) console.error(error);
+    }).finally(() => {
+      if (pendingSubmissions.get(owner) === question) pendingSubmissions.delete(owner);
+    });
+  }
 };
 
 const main = async checklist => {
   const checklistTitle = checklist?.document.title;
   await ensurePreferencesLoaded();
   await setFinalExamComponentsFromStorage();
+  scanPendingQuestionTrees();
 
   // Re-assert the badge in case a page re-render dropped it.
   ensureModeBadge();
@@ -1258,9 +1864,9 @@ const main = async checklist => {
   if (!guardChecklist()) return;
 
   questions = [];
-  const isAtLeaseOneSet = await setQuestionSections();
+  setQuestionSections();
 
-  if (!isAtLeaseOneSet) {
+  if (!questions.length) {
     // Nothing to solve yet (components or the question DOM are still loading).
     // If a solve was requested, keep it outstanding and retry shortly instead
     // of dropping it - otherwise a single tap on a fresh page does nothing.
@@ -1278,17 +1884,20 @@ const main = async checklist => {
     questions = questions.filter(question => allowed
       ? [question.questionDiv, question.questionElement, ...(question.inputs || []).flat()].some(element => allowed.has(element))
       : question.questionDiv?.ownerDocument === checklist.document);
-    highlightVisibleQuestions();
-    autoSolveVisibleQuestions();
-    for (const question of questions) {
+  }
+
+  const visible = questions.filter(question => !question.skip && question.questionDiv.isConnected
+    && isVisibleElement(question.questionElement || question.questionDiv));
+  visible.forEach(highlightQuestion);
+
+  if (checklist) {
+    const solved = await autoSolveVisibleQuestions(visible);
+    for (const question of solved) {
       if (!guardChecklist()) return;
-      if (question.questionDiv.isConnected && autoSolvedQuestions.has(question.questionDiv))
-        await submitAnswers(question.questionDiv, true, checklist.signal);
+      await submitAnswers(question, { once: true, signal: checklist.signal });
     }
     return;
   }
-
-  highlightVisibleQuestions();
 
   if (checklistRunning) {
     // An explicit solve stays solve-only, even in Brutal mode: it selects the
@@ -1296,62 +1905,43 @@ const main = async checklist => {
     // arms a one-shot force submit that answers and submits the questions in
     // the current view - typically an exam or quiz the checklist itself skips.
     if (solveRequested) {
-      solveRequested = false;
-      autoSolveVisibleQuestions();
+      await solveOnRequest(visible);
     } else if (brutalForceSubmit) {
       brutalForceSubmit = false;
-      const { selected, considered, visible } = autoSolveVisibleQuestions();
-      if (selected > 0 || considered > 0)
-        for (const question of visible)
-          await submitAnswers(question.questionDiv, false, undefined, { force: true });
+      queueSubmissions(await autoSolveVisibleQuestions(visible), true);
     }
     return;
   }
 
   if ((tabControls?.dataset.mode || mode) === 'brutal') {
-    // Brutal: solve and submit on every run, no hotkey needed. The
-    // autoSolvedQuestions set (and the submit debounce) keep repeat runs from
-    // re-clicking answers or double-submitting.
     solveRequested = false;
-    const { selected, considered, visible } = autoSolveVisibleQuestions();
     const forceSubmit = brutalForceSubmit;
     brutalForceSubmit = false;
-
-    // Continuous runs submit only when they selected something new. An
-    // explicit switch to brutal (forceSubmit) submits as long as there are
-    // visible questions to submit - even if every answer was already
-    // selected. No visible questions at all = nothing to submit.
-    if (selected > 0 || (forceSubmit && considered > 0))
-      for (const question of visible)
-        await submitAnswers(question.questionDiv, false, undefined, { force: forceSubmit });
+    const candidates = forceSubmit ? visible : visible.filter(question => !wasSubmitted(question));
+    queueSubmissions(await autoSolveVisibleQuestions(candidates), forceSubmit);
   } else if (solveRequested) {
-    solveRequested = false;
-    autoSolveVisibleQuestions();
+    await solveOnRequest(visible);
   }
 };
 
 let solveRetryTimer = null;
 
-// Retry an outstanding solve request until the questions are actually present.
-// Bounded, so it can never spin forever on a page with no solvable questions.
-const scheduleSolveRetry = (attempt = 1) => {
-  if (solveRetryTimer || attempt > 20 || !solveRequested)
+const solveOnRequest = async visible => {
+  if ((await autoSolveVisibleQuestions(visible)).length) solveRequested = false;
+  else scheduleSolveRetry();
+};
+
+const scheduleSolveRetry = () => {
+  if (solveRetryTimer || !solveRequested)
     return;
+  if (Date.now() >= solveRequestUntil) {
+    solveRequested = false;
+    return;
+  }
 
   solveRetryTimer = setTimeout(() => {
     solveRetryTimer = null;
-
-    if (isSuspendRunning) {
-      scheduleSolveRetry(attempt + 1);
-      return;
-    }
-
-    if (components.length === 0) {
-      scheduleSolveRetry(attempt + 1);
-      return;
-    }
-
-    suspendMain();
+    if (solveRequested) suspendMain();
   }, 250);
 };
 
@@ -1390,45 +1980,155 @@ const suspendMain = async checklist => {
 };
 
 const observedQuestionScopes = new WeakSet();
+const observedFrames = new WeakSet();
+const pendingQuestionTrees = new Set();
 let questionRefreshTimer = null;
 let isQuestionRefreshPending = false;
-let lastVisibleSignature = null;
+let submitCandidateVersion = 0;
 
-const observeQuestionScope = scope => {
-  if (!scope?.querySelectorAll || observedQuestionScopes.has(scope))
-    return;
-
-  observedQuestionScopes.add(scope);
-
-  try {
-    new MutationObserver(records => {
-      // Settings text and switches are not question changes.
-      if (records.some(record => !record.target.closest?.(`#${MODE_CONTROLS_ID}`)))
-        queueQuestionRefresh();
-    }).observe(scope, {
-      childList: true,
-      subtree: true
-    });
-  } catch (e) {
-  }
+const invalidateQuestionInputs = element => {
+  const scope = unwrapElementContent(element);
+  basicInputsCache.delete(scope);
+  questionElementCache.delete(scope);
 };
 
-const observeNestedQuestionScopes = scope => {
-  observeQuestionScope(scope);
+const indexQuestionElement = element => {
+  const previous = resolvedQuestionDivs.get(element);
+  let component;
+  for (const name of element.classList) {
+    component = components.get(name);
+    if (component)
+      break;
+  }
 
-  const elements = scope?.querySelectorAll?.('*') || [];
-  elements.forEach(element => {
-    if (element.shadowRoot)
-      observeNestedQuestionScopes(element.shadowRoot);
+  if (previous === component)
+    return false;
+  if (previous) {
+    autoSolvedQuestions.delete(unwrapElementContent(element));
+    invalidateQuestionInputs(element);
+    clearBasicHighlights(unwrapElementContent(element));
+    resolvedQuestionDivs.delete(element);
+  }
+  if (component)
+    resolvedQuestionDivs.set(element, component);
+  return true;
+};
 
-    if (element.tagName?.toLowerCase() === 'iframe') {
-      try {
-        if (element.contentDocument)
-          observeNestedQuestionScopes(element.contentDocument);
-      } catch (e) {
+const ignoreRefreshNode = node => node.matches?.('style[data-netacad-solver-highlight], style[data-force-select]')
+  || node.closest?.(`#${MODE_CONTROLS_ID}`);
+const courseClasses = value => (value || '').split(/\s+/)
+  .filter(name => name && name !== HIGHLIGHT_CLASS && name !== HIGHLIGHT_ACCENT_CLASS).join(' ');
+const courseStyle = value => (value || '').replace(/--netacad-hl-[\w-]+\s*:[^;]*(?:;|$)/g, '').trim();
+
+const questionObserver = new MutationObserver(records => {
+  let changed = false;
+  let submitCandidatesChanged = false;
+  const edited = new Set();
+
+  for (const { type, target, attributeName, oldValue, addedNodes, removedNodes } of records) {
+    const element = target.nodeType === Node.TEXT_NODE ? target.parentElement : target;
+    if (!element || ignoreRefreshNode(element))
+      continue;
+
+    if (attributeName === 'class') {
+      if (courseClasses(oldValue) === courseClasses(element.getAttribute('class')))
+        continue;
+      indexQuestionElement(element);
+    } else if (attributeName === 'style') {
+      if (courseStyle(oldValue) === courseStyle(element.getAttribute('style')))
+        continue;
+    } else if (type === 'childList') {
+      const added = [...addedNodes].filter(node => !ignoreRefreshNode(node));
+      if (!added.length && ![...removedNodes].some(node => !ignoreRefreshNode(node)))
+        continue;
+      for (const node of added) {
+        if (node.nodeType === Node.ELEMENT_NODE)
+          pendingQuestionTrees.add(node);
       }
     }
+
+    if (type !== 'attributes' || ['id', 'for', 'type', 'alt'].includes(attributeName)) {
+      for (let node = element; node; node = node.parentNode || node.host) {
+        if (resolvedQuestionDivs.has(node))
+          edited.add(node);
+      }
+    }
+
+    if (type !== 'attributes' || ['type', 'role', 'href', 'value', 'aria-label'].includes(attributeName))
+      submitCandidatesChanged = true;
+    changed = true;
+  }
+
+  for (const element of edited) invalidateQuestionInputs(element);
+  if (submitCandidatesChanged) submitCandidateVersion++;
+  if (changed) queueQuestionRefresh();
+});
+
+const observeQuestionScope = scope => {
+  if (observedQuestionScopes.has(scope))
+    return;
+  observedQuestionScopes.add(scope);
+  questionObserver.observe(scope, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributeOldValue: true,
+    attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'id', 'for', 'type', 'alt', 'role', 'href', 'value', 'aria-label', 'disabled', 'aria-disabled']
   });
+  scope.addEventListener('scroll', queueQuestionRefresh, true);
+  scope.addEventListener('change', event => {
+    if ((getTabControls()?.dataset.mode || mode) === 'brutal' && !ignoreRefreshNode(event.target))
+      queueQuestionRefresh();
+  }, true);
+};
+
+const scanQuestionTree = scope => {
+  if (!scope?.isConnected)
+    return false;
+  let changed = false;
+
+  if (scope.nodeType !== Node.ELEMENT_NODE) {
+    if (!observedQuestionScopes.has(scope)) {
+      observeQuestionScope(scope);
+      changed = true;
+      if (scope.host)
+        invalidateQuestionInputs(scope.host);
+    }
+    enableTextSelection(scope);
+  }
+
+  const visit = element => {
+    if (element.className && indexQuestionElement(element))
+      changed = true;
+    if (element.shadowRoot && scanQuestionTree(element.shadowRoot))
+      changed = true;
+    if (element.tagName === 'IFRAME') {
+      if (!observedFrames.has(element)) {
+        observedFrames.add(element);
+        element.addEventListener('load', () => {
+          if (element.contentDocument) pendingQuestionTrees.add(element.contentDocument);
+          queueQuestionRefresh();
+        });
+      }
+      if (scanQuestionTree(element.contentDocument))
+        changed = true;
+    }
+  };
+
+  if (scope.nodeType === Node.ELEMENT_NODE)
+    visit(scope);
+  for (const element of scope.querySelectorAll('*'))
+    visit(element);
+  return changed;
+};
+
+const scanPendingQuestionTrees = () => {
+  for (const root of pendingQuestionTrees) {
+    let parent = root.parentNode;
+    while (parent && !pendingQuestionTrees.has(parent)) parent = parent.parentNode;
+    if (!parent && scanQuestionTree(root)) submitCandidateVersion++;
+  }
+  pendingQuestionTrees.clear();
 };
 
 const queueQuestionRefresh = () => {
@@ -1438,13 +2138,10 @@ const queueQuestionRefresh = () => {
   questionRefreshTimer = setTimeout(() => {
     questionRefreshTimer = null;
 
-    try {
-      observeNestedQuestionScopes(document);
-    } catch (e) {
-    }
-
-    if (components.length === 0)
+    if (components.size === 0) {
+      scanPendingQuestionTrees();
       return;
+    }
 
     if (isSuspendRunning) {
       isQuestionRefreshPending = true;
@@ -1463,6 +2160,7 @@ let lastSolveAt = 0;
 // This is what makes a single tap work on a freshly loaded page instead of
 // appearing to need a held key.
 let solveRequested = false;
+let solveRequestUntil = 0;
 
 // One Ctrl+Shift+Y press reaches us twice: once from the in-page keydown
 // handler and once from the manifest command routed through the background
@@ -1475,28 +2173,10 @@ const requestSolve = () => {
 
   lastSolveAt = now;
   solveRequested = true;
+  solveRequestUntil = now + 5000;
+  pendingQuestionTrees.add(document);
 
-  requestHighlight();
-};
-
-const requestHighlight = () => {
-  // Deliberately no "components.length === 0" bail-out: main() loads the
-  // course URLs from storage first, and the request is retried by later runs,
-  // so pressing the hotkey on a freshly loaded page still solves.
   suspendMain();
-};
-
-// Compute a stable signature of which components are currently visible, so the
-// periodic safety-net poll only triggers a refresh when the visible set of
-// questions actually changes. Comparing against the previous signature (rather
-// than against the internal question list) prevents a perpetual refresh loop.
-const computeVisibleSignature = async () => {
-  try {
-    const visibleContainers = await findVisibleFromComponents(document, components);
-    return `${mode}:${[...visibleContainers].sort().join('|')}`;
-  } catch (e) {
-    return null;
-  }
 };
 
 if (window) {
@@ -1539,36 +2219,31 @@ if (window) {
       void ensurePreferencesLoaded().then(ensureModeBadge);
     }, { once: true });
 
-  try {
-    observeNestedQuestionScopes(document);
-  } catch (e) {
-  }
+  observeQuestionScope(document);
+  pendingQuestionTrees.add(document);
+  window.addEventListener('resize', queueQuestionRefresh);
+  void setFinalExamComponentsFromStorage();
 
-  setInterval(async () => {
+  let wasChecklistRunning = false;
+  setInterval(() => {
     const tabControls = getTabControls();
     const tabMode = tabControls?.dataset.mode;
+    const checklistRunning = Boolean(tabControls?.dataset.checklistRunning);
     if (['safe', 'manual', 'brutal'].includes(tabMode) && tabMode !== mode) {
       mode = tabMode;
-      // A synced mode must never arm a force submit while a checklist runs;
-      // force submits only come from the user switching to Brutal explicitly.
-      brutalForceSubmit = tabMode === 'brutal' && !tabControls?.dataset.checklistRunning;
+      // The tab that received the explicit mode change handles its force submit.
+      brutalForceSubmit = false;
+      queueQuestionRefresh();
     }
-    if (isSuspendRunning || components.length === 0)
-      return;
-
-    const signature = await computeVisibleSignature();
-
-    if (signature === null || signature === lastVisibleSignature)
-      return;
-
-    lastVisibleSignature = signature;
-    suspendMain();
+    if (wasChecklistRunning && !checklistRunning) queueQuestionRefresh();
+    wasChecklistRunning = checklistRunning;
   }, 1500);
 
+  // Attaching an open shadow root to a mounted host emits no mutation record.
   setInterval(() => {
-    try {
-      enableTextSelectionRecursive();
-    } catch (e) {
+    if (scanQuestionTree(document)) {
+      submitCandidateVersion++;
+      queueQuestionRefresh();
     }
   }, 5000);
 }

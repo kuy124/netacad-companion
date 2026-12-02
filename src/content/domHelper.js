@@ -161,22 +161,6 @@ export const findVisibleQuestionPartsFromComponents = async (rootDocument, compo
   return results;
 };
 
-export const findElementsByIdClassAsync = async (rootDocument, componentsArray) => {
-  const results = {};
-  const pendingClasses = new Set();
-  const emptyPendingTexts = new Map();
-
-  for (const comp of componentsArray) {
-    if (!comp._id) continue;
-
-    results[comp._id] = {questionDiv: null, questionElement: null};
-    pendingClasses.add(comp._id);
-  }
-
-  await deepHtmlBatchSearchInternalAsync(rootDocument, pendingClasses, emptyPendingTexts, results);
-  return results;
-};
-
 const yieldToEventLoop = () => new Promise(resolve => setTimeout(resolve, 0));
 
 const deepHtmlBatchSearchInternalAsync = async (currentDocument, pendingClasses, pendingTexts, results) => {
@@ -385,80 +369,42 @@ export const unwrapElementContent = element => {
   return element;
 };
 
-const selectionEnabledScopes = new Set();
+const selectionEnabledScopes = new WeakSet();
 
-export const enableTextSelectionRecursive = (doc = document) => {
-  if (!doc) return;
+export const enableTextSelection = doc => {
+  const target = doc.nodeType === 9 ? doc.head || doc.documentElement : doc;
+  if (!target || selectionEnabledScopes.has(doc))
+    return;
 
-  if (!selectionEnabledScopes.has(doc)) {
-    selectionEnabledScopes.add(doc);
+  selectionEnabledScopes.add(doc);
 
-    const stopPropHandler = (e) => e.stopImmediatePropagation();
-    const protectSelectionHandler = (e) => {
-      const target = e.target;
+  const stopPropHandler = event => event.stopImmediatePropagation();
+  const protectSelectionHandler = event => {
+    const target = event.target;
+    if (target?.closest?.('video, audio, input, textarea, .html5-video-player, [data-testid="videoComponent"], .twitter-video'))
+      return;
 
-      if (target && (
-        target.tagName === 'VIDEO' ||
-        target.tagName === 'AUDIO' ||
-        target.tagName === 'INPUT' ||
-        target.tagName === 'TEXTAREA' ||
-        target.closest?.('.html5-video-player, [data-testid="videoComponent"], .twitter-video')
-      )) {
-        return;
-      }
+    if (event.detail >= 2)
+      event.stopImmediatePropagation();
+  };
 
-      if (e.detail >= 2)
-        e.stopImmediatePropagation();
-    };
+  for (const event of ['selectstart', 'selectionchange', 'contextmenu', 'dragstart', 'copy', 'cut', 'paste'])
+    doc.addEventListener(event, stopPropHandler, true);
+  for (const event of ['mousedown', 'mouseup', 'click', 'dblclick'])
+    doc.addEventListener(event, protectSelectionHandler, true);
 
-    doc.addEventListener?.('selectstart', stopPropHandler, true);
-    doc.addEventListener?.('selectionchange', stopPropHandler, true);
-    doc.addEventListener?.('contextmenu', stopPropHandler, true);
-    doc.addEventListener?.('dragstart', stopPropHandler, true);
-    doc.addEventListener?.('copy', stopPropHandler, true);
-    doc.addEventListener?.('cut', stopPropHandler, true);
-    doc.addEventListener?.('paste', stopPropHandler, true);
-    doc.addEventListener?.('mousedown', protectSelectionHandler, true);
-    doc.addEventListener?.('mouseup', protectSelectionHandler, true);
-    doc.addEventListener?.('click', protectSelectionHandler, true);
-    doc.addEventListener?.('dblclick', protectSelectionHandler, true);
+  if (target.querySelector('style[data-force-select]'))
+    return;
 
-    try {
-      const target = doc.head || doc.body || doc;
-      if (target && !target.querySelector?.('style[data-force-select]')) {
-        const style = (doc.ownerDocument || doc).createElement?.('style');
-
-        if (style) {
-          style.setAttribute('data-force-select', 'true');
-          style.textContent = `
-            *, *::before, *::after {
-              user-select: text !important;
-              -webkit-user-select: text !important;
-              -moz-user-select: text !important;
-              -ms-user-select: text !important;
-            }
-          `;
-          target.appendChild(style);
-        }
-      }
-    } catch (e) {
+  const style = (doc.ownerDocument || doc).createElement('style');
+  style.setAttribute('data-force-select', 'true');
+  style.textContent = `
+    *, *::before, *::after {
+      user-select: text !important;
+      -webkit-user-select: text !important;
+      -moz-user-select: text !important;
+      -ms-user-select: text !important;
     }
-  }
-
-  const iframes = doc.querySelectorAll?.('iframe');
-  iframes?.forEach(iframe => {
-    try {
-      if (iframe.contentDocument)
-        enableTextSelectionRecursive(iframe.contentDocument);
-    } catch (e) {
-    }
-  });
-
-  const shadowRoots = [...(doc.querySelectorAll?.('*') || [])].filter(el => el.shadowRoot);
-  shadowRoots.forEach(el => {
-    try {
-      enableTextSelectionRecursive(el.shadowRoot);
-    } catch (e) {
-    }
-  });
+  `;
+  target.appendChild(style);
 };

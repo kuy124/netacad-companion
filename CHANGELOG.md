@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.5
+
+- Easy and Brutal index questions as they render, reducing full-page scans on long quizzes.
+- Multiple-choice answers match exact, case-sensitive labels even when the choices are shuffled or carry screen-reader counters. Brutal verifies the full selection before submitting.
+- Brutal submits when the button appears or enables, including after the quiz redraws already-selected answers. It skips disabled copies and prevents duplicate automatic submits across course frames.
+- Matching questions with a dropdown per row work across shadow roots. Auto-checked activities without a Submit button no longer hold up later questions.
+- **Export answers** downloads a local JSON report with the loaded question data and resolved answer labels.
+- The chapter checklist preserves nested topic numbers, ignores hidden course frames, and pauses videos when stopped, including videos that were already playing.
+
 ## 0.1.4
 
 - Switching to Brutal during a chapter checklist now answers and submits the

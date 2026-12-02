@@ -43,6 +43,13 @@ function makeEnv({ components, html, id = 'test', storedVisible, storedMode } = 
     return { width: 100, height: 20, top: 10, left: 10, right: 110, bottom: 30, x: 10, y: 10, toJSON() {} };
   };
 
+  let documentScans = 0;
+  const documentQuery = window.Document.prototype.querySelectorAll;
+  window.Document.prototype.querySelectorAll = function (selector) {
+    if (selector === '*') documentScans++;
+    return documentQuery.call(this, selector);
+  };
+
   if (!window.CSS) window.CSS = {};
   if (!window.CSS.escape) {
     window.CSS.escape = s => String(s).replace(/[^a-zA-Z0-9_-]/g, ch => '\\' + ch);
@@ -104,6 +111,7 @@ function makeEnv({ components, html, id = 'test', storedVisible, storedMode } = 
     storageSets,
     bgVar,
     rectCalls: () => rectCalls,
+    documentScans: () => documentScans,
     trigger: async () => {
       window.document.dispatchEvent(new window.KeyboardEvent('keydown', {
         key: 'y', ctrlKey: true, shiftKey: true, bubbles: true,
@@ -257,6 +265,49 @@ async function scenarioScale() {
   s.check('zero submit clicks', !env.clicks.some(c => c === 'submit'));
   s.check('perf: 200 questions processed under 8s', elapsed < 8000, `${elapsed}ms`);
   s.check('exactly one stylesheet', doc.querySelectorAll('style[data-netacad-solver-highlight]').length === 1);
+
+  s.finish();
+  env.close();
+}
+
+// ---------------------------------------------------------------------------
+// Scenario PG: Progressive loading with an unmounted question bank entry
+// ---------------------------------------------------------------------------
+async function scenarioProgressiveLoad() {
+  const s = scenario('PG. Progressive load avoids scanning the document for unmounted questions');
+  const N = 40;
+  const components = [];
+  const fragments = [];
+  for (let i = 0; i < N; i++) {
+    const id = `p${i}`;
+    components.push({
+      _id: id, _component: 'mcq', body: `<p>Body ${i}</p>`,
+      _items: [{ text: `<p>OptA${i}</p>`, _shouldBeSelected: true }, { text: `<p>OptB${i}</p>`, _shouldBeSelected: false }],
+    });
+    fragments.push(`<div class="${id}"><div>Body ${i}</div>
+      <input type="checkbox" id="${id}-0-input"><label id="${id}-0-label" for="${id}-0-input">OptA${i}</label>
+      <input type="checkbox" id="${id}-1-input"><label id="${id}-1-label" for="${id}-1-input">OptB${i}</label></div>`);
+  }
+
+  components.push({ ...components[0], _id: 'unmounted' });
+  const env = makeEnv({ components, html: '<!doctype html><main></main>', id: 'progressive' });
+  const main = env.doc.querySelector('main');
+  for (let count = 5; count <= N; count += 5) {
+    main.insertAdjacentHTML('beforeend', fragments.slice(count - 5, count).join(''));
+    const deadline = Date.now() + 1000;
+    while (Date.now() < deadline && main.querySelectorAll(`.${H}`).length < count)
+      await sleep(20);
+  }
+
+  const highlighted = main.querySelectorAll(`.${H}`).length;
+  const scans = env.documentScans();
+  console.log(`    [progressive] ${N} questions, ${scans} whole-document scans`);
+
+  s.check('every progressively loaded question highlighted', highlighted === N, `got ${highlighted}`);
+  s.check('correct option highlighted on the last question', env.doc.getElementById(`p${N - 1}-0-label`)?.classList.contains(H));
+  s.check('wrong option not highlighted', !env.doc.getElementById(`p${N - 1}-1-label`)?.classList.contains(H));
+  s.check('progressive load does not repeatedly scan the document', scans <= 2, `${scans} scans for ${N} questions`);
+  s.check('progressive load never submits', !env.clicks.includes('submit'));
 
   s.finish();
   env.close();
@@ -1060,6 +1111,585 @@ async function scenarioMatchPairColors() {
 }
 
 // ---------------------------------------------------------------------------
+// Scenario MD: Newer matching renderer (title rows + per-row dropdown)
+// ---------------------------------------------------------------------------
+async function scenarioMatchingDropdown() {
+  const s = scenario('MD. Matching rows with dropdowns solve in Brutal');
+
+  const components = [{
+    _id: 'md1', _component: 'matching', body: '<p>Match the terms</p>',
+    _items: [
+      {
+        text: '<p>typically used on stub networks</p>',
+        _options: [
+          { text: 'a static route', _isCorrect: true },
+          { text: 'a dynamic route', _isCorrect: false },
+        ],
+      },
+      {
+        text: '<p>learned from a neighbor</p>',
+        _options: [
+          { text: 'a static route', _isCorrect: false },
+          { text: 'a dynamic route', _isCorrect: true },
+        ],
+      },
+    ],
+  }];
+
+  const html = `<!DOCTYPE html><body>
+    <div class="md1"><div>Match the terms</div><div class="matching__widget" id="md-rows"></div></div>
+    <button id="submit">Submit</button>
+  </body>`;
+
+  const env = makeEnv({ components, html, id: 'matching-dropdown' });
+
+  // Mirror the live renderer: each row is a <matching-dropdown-view> with its
+  // own shadow root; a row's list options only exist once it is opened; option
+  // text carries a screen-reader counter.
+  const rowOptions = [
+    [['a static route', 'md-correct-0'], ['a dynamic route', 'md-wrong-0']],
+    [['a static route', 'md-wrong-1'], ['a dynamic route', 'md-correct-1']],
+  ];
+  const rowTitles = ['typically used on stub networks', 'learned from a neighbor'];
+  const widget = env.doc.getElementById('md-rows');
+
+  rowOptions.forEach((options, index) => {
+    const host = env.doc.createElement('matching-dropdown-view');
+    host.setAttribute('index', String(index));
+    widget.append(host);
+
+    const sr = host.attachShadow({ mode: 'open' });
+    sr.innerHTML = `
+      <div class="matching__item-container-options-wrapper ${index}">
+        <div class="matching__item-title_inner">
+          <div class="matching__item-title" tabindex="0">
+            <div class="matching__item-title_inner">${rowTitles[index]}</div>
+          </div>
+          <div role="application" class="matching__select-container">
+            <button class="dropdown__btn js-dropdown-btn" aria-expanded="false">
+              <div class="dropdown__inner js-dropdown-inner">Please select an option</div>
+            </button>
+            <ul role="listbox" class="dropdown__list js-dropdown-list"></ul>
+          </div>
+        </div>
+      </div>`;
+
+    const button = sr.querySelector('.dropdown__btn');
+    const list = sr.querySelector('.dropdown__list');
+
+    // The real widget mounts the options when the list opens.
+    button.addEventListener('click', () => {
+      if (list.childElementCount) {
+        list.innerHTML = '';
+        button.setAttribute('aria-expanded', 'false');
+        return;
+      }
+
+      list.innerHTML = options.map(([text, id], optionIndex) => `<li role="option"
+        id="dropdown__item-index-${optionIndex}" class="dropdown__item js-dropdown-list-item">
+        <div class="dropdown__item-inner js-dropdown-list-item-inner" tabindex="0" value="${text}"
+          id="${id}">${text}<span class="sr-only">, ${optionIndex + 1} of ${options.length}, not selected</span></div>
+        </li>`).join('');
+      button.setAttribute('aria-expanded', 'true');
+    });
+
+    list.addEventListener('click', event => {
+      const option = event.target.closest('.js-dropdown-list-item-inner');
+
+      if (!option)
+        return;
+
+      button.querySelector('.js-dropdown-inner').textContent = option.getAttribute('value');
+      list.innerHTML = '';
+      button.setAttribute('aria-expanded', 'false');
+    });
+  });
+
+  await sleep(500);
+  s.check('safe idle: nothing selected', !env.programmaticClicks.some(c => c.startsWith('md-')));
+
+  await env.trigger();
+  await sleep(1500);
+
+  s.check('correct option 0 clicked', env.programmaticClicks.includes('md-correct-0'),
+    env.programmaticClicks.join(','));
+  s.check('correct option 1 clicked', env.programmaticClicks.includes('md-correct-1'),
+    env.programmaticClicks.join(','));
+  s.check('wrong options not clicked',
+    !env.programmaticClicks.includes('md-wrong-0') && !env.programmaticClicks.includes('md-wrong-1'));
+  s.check('row titles highlighted',
+    env.doc.querySelectorAll(`matching-dropdown-view`).length === 2
+      && [...widget.querySelectorAll('matching-dropdown-view')]
+        .every(host => host.shadowRoot.querySelector(`.${H}`)));
+  s.check('safe solve never submits', !env.clicks.includes('submit'));
+
+  await env.toggleMode();
+  await sleep(2500);
+
+  s.check('brutal: submit clicked exactly once',
+    env.clicks.filter(c => c === 'submit').length === 1, JSON.stringify(env.clicks));
+
+  await sleep(3000);
+  s.check('no double submit while idle',
+    env.clicks.filter(c => c === 'submit').length === 1, JSON.stringify(env.clicks));
+  s.check('option is not toggled back off',
+    widget.querySelectorAll('matching-dropdown-view')[0].shadowRoot
+      .querySelector('.js-dropdown-inner').textContent === 'a static route');
+
+  s.finish();
+  env.close();
+}
+
+// ---------------------------------------------------------------------------
+// Scenario MD2: A matching activity with no Submit control must not warn
+// ---------------------------------------------------------------------------
+async function scenarioMatchingDropdownNoSubmit() {
+  const s = scenario('MD2. Matching without a Submit control stays quiet');
+
+  const components = [{
+    _id: 'md2', _component: 'matching', body: '<p>Match the terms</p>',
+    _items: [{
+      text: '<p>typically used on stub networks</p>',
+      _options: [{ text: 'a static route', _isCorrect: true }, { text: 'a dynamic route', _isCorrect: false }],
+    }],
+  }];
+
+  const html = `<!DOCTYPE html><body>
+    <div class="md2"><div>Match the terms</div><div class="matching__widget"><div id="md2-rows"></div></div></div>
+  </body>`;
+
+  const env = makeEnv({ components, html, id: 'matching-no-submit' });
+  const warnings = [];
+  env.window.console.warn = (...args) => warnings.push(args.join(' '));
+
+  const rowsRoot = env.doc.getElementById('md2-rows').attachShadow({ mode: 'open' });
+  // The live widget keeps options mounted but hidden until the list opens.
+  // Here the list never becomes visible: selecting must still fall back to the
+  // hidden option, exactly like a renderer that only needs the option click.
+  rowsRoot.innerHTML = `
+    <div class="matching__item" index="0">
+      <div class="matching__item-title"><div class="matching__item-title_inner">typically used on stub networks</div></div>
+      <button class="dropdown__btn js-dropdown-btn" aria-expanded="false"><span class="js-dropdown-inner">Please select an option</span></button>
+      <ul class="dropdown__list js-dropdown-list" style="display:none">
+        <li role="option" class="dropdown__item js-dropdown-list-item">
+          <div class="dropdown__item-inner js-dropdown-list-item-inner" tabindex="0" value="a static route"
+            id="md2-correct">a static route<span class="sr-only">, 2 of 2, not selected</span></div>
+        </li>
+      </ul>
+    </div>`;
+
+  const button = rowsRoot.querySelector('.dropdown__btn');
+  const list = rowsRoot.querySelector('.dropdown__list');
+
+  list.addEventListener('click', event => {
+    if (!event.target.closest('.js-dropdown-list-item-inner'))
+      return;
+
+    button.querySelector('.js-dropdown-inner').textContent = 'a static route';
+  });
+
+  await sleep(400);
+  await env.toggleMode();
+  const deadline = Date.now() + 5000;
+  while (!env.programmaticClicks.includes('md2-correct') && Date.now() < deadline) await sleep(40);
+
+  s.check('answer selected without a Submit control',
+    env.programmaticClicks.includes('md2-correct'), env.programmaticClicks.join(','));
+  s.check('no missing-Submit warning for an auto-checked activity',
+    !warnings.some(warning => warning.includes('Submit')), warnings.join(' | '));
+
+  s.finish();
+  env.close();
+}
+
+// ---------------------------------------------------------------------------
+// Scenario MD3: objectMatching {question,answer} rendered as dropdown rows
+// ---------------------------------------------------------------------------
+// The real final exam stores matching pairs as {question, answer}. When that
+// renders as one dropdown per pair it must still be answered, not left blank.
+async function scenarioMatchingPairsDropdown() {
+  const s = scenario('MD3. objectMatching pairs solve through row dropdowns');
+
+  const components = [{
+    _id: 'mp1', _component: 'objectMatching', body: '<p>Match the items</p>',
+    _items: [
+      { question: '4th', answer: 'Apply policies.' },
+      { question: '3rd', answer: 'Monitor.' },
+    ],
+  }];
+
+  const html = `<!DOCTYPE html><body>
+    <div class="mp1"><div>Match the items</div><div class="matching__widget" id="mp-rows"></div></div>
+    <button id="submit">Submit</button>
+  </body>`;
+
+  const env = makeEnv({ components, html, id: 'matching-pairs-dropdown' });
+  const widget = env.doc.getElementById('mp-rows');
+  const rowData = [
+    ['4th', [['Apply policies.', 'mp-correct-0'], ['Monitor.', 'mp-wrong-0']]],
+    ['3rd', [['Apply policies.', 'mp-wrong-1'], ['Monitor.', 'mp-correct-1']]],
+  ];
+
+  rowData.forEach(([title, options], index) => {
+    const host = env.doc.createElement('matching-dropdown-view');
+    host.setAttribute('index', String(index));
+    widget.append(host);
+    const sr = host.attachShadow({ mode: 'open' });
+    sr.innerHTML = `
+      <div class="matching__item-title"><div class="matching__item-title_inner">${title}</div></div>
+      <button class="dropdown__btn js-dropdown-btn" aria-expanded="false"><span class="js-dropdown-inner">Please select an option</span></button>
+      <ul class="dropdown__list js-dropdown-list"></ul>`;
+
+    const button = sr.querySelector('.dropdown__btn');
+    const list = sr.querySelector('.dropdown__list');
+
+    button.addEventListener('click', () => {
+      list.innerHTML = options.map(([text, id], optionIndex) => `<li role="option"
+        id="dropdown__item-index-${optionIndex}" class="dropdown__item js-dropdown-list-item">
+        <div class="dropdown__item-inner js-dropdown-list-item-inner" tabindex="0" value="${text}"
+          id="${id}">${text}<span class="sr-only">, ${optionIndex + 1} of ${options.length}, not selected</span></div>
+        </li>`).join('');
+      button.setAttribute('aria-expanded', 'true');
+    });
+
+    list.addEventListener('click', event => {
+      const option = event.target.closest('.js-dropdown-list-item-inner');
+      if (!option)
+        return;
+      button.querySelector('.js-dropdown-inner').textContent = option.getAttribute('value');
+      list.innerHTML = '';
+      button.setAttribute('aria-expanded', 'false');
+    });
+  });
+
+  await sleep(400);
+  await env.toggleMode();
+  await sleep(2500);
+
+  s.check('row 1 answered from the pair answer', env.programmaticClicks.includes('mp-correct-0'),
+    env.programmaticClicks.join(','));
+  s.check('row 2 answered from the pair answer', env.programmaticClicks.includes('mp-correct-1'),
+    env.programmaticClicks.join(','));
+  s.check('wrong pair answers not clicked',
+    !env.programmaticClicks.includes('mp-wrong-0') && !env.programmaticClicks.includes('mp-wrong-1'));
+  s.check('both pair rows highlighted',
+    [...widget.querySelectorAll('matching-dropdown-view')].every(host => host.shadowRoot.querySelector(`.${H}`)));
+  s.check('brutal submits once', env.clicks.filter(c => c === 'submit').length === 1, JSON.stringify(env.clicks));
+
+  s.finish();
+  env.close();
+}
+
+// ---------------------------------------------------------------------------
+// Scenario SH: Options rendered in a different order from the course data
+// ---------------------------------------------------------------------------
+// NetAcad can render answer choices in an order that does not match the
+// component's item order. Selecting by index then marks the wrong choice, so
+// the solver must match the rendered label text to the correct item.
+async function scenarioShuffledOptions() {
+  const s = scenario('SH. Shuffled options pick the correct choice');
+
+  const components = [{
+    _id: 'shuf', _component: 'mcq', body: '<p>What is the output?</p>',
+    _items: [
+      { text: '[1, 1, 1, 2]', _shouldBeSelected: true },
+      { text: '[1, 2, 2, 2]', _shouldBeSelected: false },
+      { text: '[2, 1, 1, 2]', _shouldBeSelected: false },
+    ],
+  }];
+
+  // Rendered order differs from the data order: the correct text is second.
+  const html = `<!DOCTYPE html><body>
+    <div class="shuf"><div>What is the output?</div>
+      <input type="radio" name="shuf" id="shuf-0-input"><label id="shuf-0-label" for="shuf-0-input">[1, 2, 2, 2]</label>
+      <input type="radio" name="shuf" id="shuf-1-input"><label id="shuf-1-label" for="shuf-1-input">[1, 1, 1, 2]</label>
+      <input type="radio" name="shuf" id="shuf-2-input"><label id="shuf-2-label" for="shuf-2-input">[2, 1, 1, 2]</label>
+    </div>
+    <button id="submit">Submit</button>
+  </body>`;
+
+  const env = makeEnv({ components, html, id: 'shuffled-options' });
+  await sleep(600);
+
+  s.check('safe mode highlights the correct rendered option',
+    env.doc.getElementById('shuf-1-label')?.classList.contains(H)
+      && !env.doc.getElementById('shuf-0-label')?.classList.contains(H));
+
+  await env.toggleMode();
+  await sleep(2500);
+
+  s.check('brutal clicks the correct input',
+    env.programmaticClicks.includes('shuf-1-input') && !env.programmaticClicks.includes('shuf-0-input'),
+    env.programmaticClicks.join(','));
+  s.check('correct radio ends up checked', env.doc.getElementById('shuf-1-input')?.checked === true);
+  s.check('wrong radio stays unchecked', env.doc.getElementById('shuf-0-input')?.checked !== true);
+  s.check('brutal submits once', env.clicks.filter(c => c === 'submit').length === 1, JSON.stringify(env.clicks));
+
+  s.finish();
+  env.close();
+}
+
+// ---------------------------------------------------------------------------
+// Scenario EX: One-click answer export (the diagnostic the UI button uses)
+// ---------------------------------------------------------------------------
+async function scenarioAnswerExport() {
+  const s = scenario('EX. Export answers report');
+
+  const components = [{
+    _id: 'ex1', _component: 'mcq', body: '<p>Body</p>',
+    _items: [
+      { text: '<p>[1, 1, 1, 2]</p>', _shouldBeSelected: true },
+      { text: '<p>[1, 2, 2, 2]</p>', _shouldBeSelected: false },
+    ],
+  }];
+  const html = `<!DOCTYPE html><body><div class="ex1"><div>Body</div>
+    <input type="radio" name="ex1" id="ex1-0-input"><label id="ex1-0-label" for="ex1-0-input">[1, 2, 2, 2]</label>
+    <input type="radio" name="ex1" id="ex1-1-input"><label id="ex1-1-label" for="ex1-1-input">[1, 1, 1, 2]</label>
+    </div></body>`;
+
+  const env = makeEnv({ components, html, id: 'answers-export' });
+  await sleep(700);
+
+  s.check('export button exists', Boolean(env.doc.querySelector('.solver-export')));
+  const report = await env.window.__netacadSolverAnswerReport();
+  s.check('export includes the page url', typeof report.url === 'string' && report.url.includes('answers-export'));
+  s.check('export includes every question', report.questions.length === 1);
+
+  const question = report.questions[0];
+  s.check('export resolves the question type', question.questionType === 'basic', question.questionType);
+  s.check('export keeps correctness flags',
+    question.items[0].correct === true && question.items[1].correct === false);
+  s.check('export aligns DOM labels to data order (shuffle-safe)',
+    question.domLabels[0] === '[1, 1, 1, 2]' && question.domLabels[1] === '[1, 2, 2, 2]',
+    JSON.stringify(question.domLabels));
+  s.check('export includes the raw course data', Array.isArray(report.raw) && report.raw.length === 1);
+
+  s.finish();
+  env.close();
+}
+
+// ---------------------------------------------------------------------------
+// Scenario AMB: Answer text that contains another answer, with the renderer's
+// "N of 4" screen-reader counter appended to each label
+// ---------------------------------------------------------------------------
+// The widget appends ", N of M" to every option, so exact label matching used
+// to fail and fall back to substring matching: the correct "2" matched "2None",
+// "in" matched "print", etc. The wrong choice got clicked and points were lost.
+async function scenarioAmbiguousLabels() {
+  const s = scenario('AMB. Answer-text collisions resolve to the exact option');
+
+  const components = [
+    {
+      _id: 'amb1', _component: 'mcq', body: '<p>Output?</p>',
+      _items: [
+        { text: '<p>2None</p>', _shouldBeSelected: false },
+        { text: '<p>1</p>', _shouldBeSelected: false },
+        { text: '<p>the code will cause a runtime error</p>', _shouldBeSelected: false },
+        { text: '<p>2</p>', _shouldBeSelected: true },
+      ],
+    },
+    {
+      _id: 'amb2', _component: 'mcq', body: '<p>Illegal names? (Select two)</p>',
+      _items: [
+        { text: '<p>In</p>', _shouldBeSelected: false },
+        { text: '<p>for</p>', _shouldBeSelected: true },
+        { text: '<p>print</p>', _shouldBeSelected: false },
+        { text: '<p>in</p>', _shouldBeSelected: true },
+      ],
+    },
+  ];
+
+  const opt = (qid, i, text, type = 'radio') =>
+    `<input type="${type}" name="${qid}" id="${qid}-${i}-input"><label id="${qid}-${i}-label" for="${qid}-${i}-input"><code>${text}</code><span class="sr-only"> ${i + 1} of 4</span></label>`;
+
+  const html = `<!DOCTYPE html><body>
+    <div class="amb1"><div>Output?</div>
+      ${opt('amb1', 0, '2None')}${opt('amb1', 1, '1')}
+      ${opt('amb1', 2, 'the code will cause a runtime error')}${opt('amb1', 3, '2')}
+    </div>
+    <div class="amb2"><div>Illegal names? (Select two)</div>
+      ${opt('amb2', 0, 'in', 'checkbox')}${opt('amb2', 1, 'for', 'checkbox')}
+      ${opt('amb2', 2, 'print', 'checkbox')}${opt('amb2', 3, 'In', 'checkbox')}
+    </div>
+  </body>`;
+
+  const env = makeEnv({ components, html, id: 'ambiguous-labels' });
+  await sleep(600);
+
+  s.check('safe highlights the exact "2" label, not "2None"',
+    env.doc.getElementById('amb1-3-label')?.classList.contains(H)
+      && !env.doc.getElementById('amb1-0-label')?.classList.contains(H));
+
+  await env.trigger();
+  await sleep(300);
+
+  s.check('clicks the exact "2" input, not "2None"',
+    env.programmaticClicks.includes('amb1-3-input') && !env.programmaticClicks.includes('amb1-0-input'),
+    env.programmaticClicks.join(','));
+  const checked = qid => [...env.doc.querySelectorAll(`.${qid} input:checked`)].map(input => input.id);
+  s.check('select-two picks "for" and lowercase "in"',
+    checked('amb2').join(',') === 'amb2-0-input,amb2-1-input', checked('amb2').join(','));
+
+  env.doc.querySelector('#amb1-0-label code').firstChild.data = '2';
+  env.doc.querySelector('#amb1-3-label code').firstChild.data = '2None';
+  await sleep(400);
+  s.check('text changes on reused labels move the highlight',
+    env.doc.getElementById('amb1-0-label').classList.contains(H)
+      && !env.doc.getElementById('amb1-3-label').classList.contains(H));
+
+  s.finish();
+  env.close();
+}
+
+async function scenarioBrutalLateChoices() {
+  const s = scenario('Brutal waits for all choices and corrects the selection before submitting');
+  const components = [{ _id: 'late', _component: 'mcq', body: 'Pick two', _items: [
+    { text: 'First', _shouldBeSelected: true },
+    { text: 'Second', _shouldBeSelected: true },
+    { text: 'Second choice is wrong', _shouldBeSelected: false },
+  ] }];
+  const env = makeEnv({ components, storedMode: 'brutal', html: `<!doctype html>
+    <div class="component late"><p>Pick two</p>
+      <input type="checkbox" id="late-0-input"><label for="late-0-input">First</label>
+      <input type="checkbox" id="late-1-input" checked><label for="late-1-input">Second choice is wrong</label>
+      <button id="submit">Submit</button>
+    </div>` });
+  const submitted = [];
+  const doc = env.doc;
+  doc.getElementById('submit').onclick = () => submitted.push([...doc.querySelectorAll('.late input:checked')].map(input => input.id));
+  await sleep(400);
+  s.check('an incomplete match does not submit', submitted.length === 0, JSON.stringify(submitted));
+  doc.getElementById('submit').insertAdjacentHTML('beforebegin',
+    '<input type="checkbox" id="late-2-input"><label for="late-2-input">Second</label>');
+  await sleep(600);
+  s.check('only the two correct checkboxes are submitted once',
+    JSON.stringify(submitted) === '[["late-0-input","late-2-input"]]', JSON.stringify(submitted));
+  s.finish();
+  env.close();
+}
+
+async function scenarioBrutalProgressiveLoad() {
+  const s = scenario('Brutal keeps processing new questions while other activities lack Submit');
+  const question = id => ({ _id: id, _component: 'mcq', body: 'Pick the number', _items: [
+    { text: '4', _shouldBeSelected: true }, { text: '44', _shouldBeSelected: false },
+  ] });
+  const render = (id, extra = '') => `<div class="component ${id}"><p>Pick the number</p>
+    <input type="radio" name="${id}" id="${id}-0-input"><label for="${id}-0-input">44</label>
+    <input type="radio" name="${id}" id="${id}-1-input"><label for="${id}-1-input">4</label>${extra}</div>`;
+  const ids = Array.from({ length: 36 }, (_, index) => `auto${index}`);
+  const env = makeEnv({ components: [...ids.map(question), question('next')], storedMode: 'brutal',
+    html: `<!doctype html><main>${ids.map(id => render(id)).join('')}</main>` });
+  const doc = env.doc;
+  await sleep(450);
+  const started = Date.now();
+  doc.querySelector('main').insertAdjacentHTML('beforeend', render('next', '<button id="submit">Submit</button>'));
+  while (Date.now() - started < 1500 && !env.clicks.includes('submit'))
+    await sleep(20);
+  s.check('all 36 earlier answers were selected correctly',
+    ids.every(id => doc.getElementById(`${id}-1-input`).checked && !doc.getElementById(`${id}-0-input`).checked));
+  s.check('the next question is highlighted and submitted within 1.5 seconds',
+    doc.querySelector('label[for="next-1-input"]').classList.contains(H)
+      && doc.getElementById('next-1-input').checked && env.clicks.filter(click => click === 'submit').length === 1,
+    `${Date.now() - started}ms`);
+  s.finish();
+  env.close();
+}
+
+async function scenarioBrutalSharedSubmit() {
+  const s = scenario('Brutal waits for all rendered questions sharing Submit');
+  const components = ['first', 'second'].map(id => ({ _id: id, body: id, _items: [
+    { text: 'Ready', _shouldBeSelected: true }, { text: 'Wait', _shouldBeSelected: false },
+  ] }));
+  const env = makeEnv({ components, storedMode: 'brutal', html: `<!doctype html>
+    <form>${components.map(({ _id: id }) => `<div class="component ${id}"><p>${id}</p>
+      <input type="radio" name="${id}" id="${id}-ready"><label for="${id}-ready">Ready</label>
+      <input type="radio" name="${id}" id="${id}-wait"><label for="${id}-wait">Wait</label>
+    </div>`).join('')}<button id="submit" type="button">Submit answers</button></form>` });
+  const { doc, window } = env;
+  const first = doc.querySelector('.first');
+  const second = doc.querySelector('.second');
+  const beforeScroll = () => ({ top: 10000, bottom: 10020, left: 10, right: 110, width: 100, height: 20 });
+  const afterScroll = window.Element.prototype.getBoundingClientRect;
+  second.getBoundingClientRect = second.querySelector('p').getBoundingClientRect = beforeScroll;
+  const submissions = [];
+  doc.getElementById('submit').onclick = () => submissions.push(doc.querySelectorAll('form input:checked').length);
+  await sleep(350);
+  s.check('a shared Submit is not clicked while a rendered question is unanswered',
+    doc.getElementById('first-ready').checked && !doc.getElementById('second-ready').checked && submissions.length === 0,
+    JSON.stringify(submissions));
+
+  first.getBoundingClientRect = first.querySelector('p').getBoundingClientRect = beforeScroll;
+  second.getBoundingClientRect = second.querySelector('p').getBoundingClientRect = afterScroll;
+  doc.dispatchEvent(new window.Event('scroll'));
+  await sleep(350);
+  s.check('scrolling to the next question allows one submission with both answers',
+    submissions.join(',') === '2', JSON.stringify(submissions));
+  first.getBoundingClientRect = first.querySelector('p').getBoundingClientRect = afterScroll;
+  doc.dispatchEvent(new window.Event('scroll'));
+  await sleep(200);
+  s.check('scrolling back does not resubmit the shared form', submissions.length === 1);
+  s.finish();
+  env.close();
+}
+
+async function scenarioBrutalSubmitAcrossQuestions() {
+  const s = scenario('Brutal submits consecutive questions through renderer changes');
+  const components = Array.from({ length: 8 }, (_, index) => ({
+    _id: `step${index + 1}`, _component: 'mcq', body: 'Pick a color', _items: [
+      { text: 'Blue', _shouldBeSelected: true }, { text: 'Green', _shouldBeSelected: false },
+    ],
+  }));
+  const legacy = { _id: 'legacy', _component: 'dropdown', _items: [
+    { text: 'Another color', _options: [{ text: 'Red', _isCorrect: true }] },
+  ] };
+  const env = makeEnv({ components: [...components, legacy], storedMode: 'brutal', html: `<!doctype html>
+    <aside class="legacy"><div index="0"><span>Another color</span><div id="dropdown__item-index-0">Red</div></div></aside>
+    <section class="component"><p>Pick a color</p><div class="choices"></div>
+      <button id="submit">Submit</button></section>` });
+  const owner = env.doc.querySelector('section.component');
+  const choices = owner.querySelector('.choices');
+  const submit = env.doc.getElementById('submit');
+  const attempts = [];
+  let step = 0;
+  const renderChoices = (checked = false) => {
+    choices.innerHTML = `<input type="radio" name="color" id="blue" ${checked ? 'checked' : ''}>
+      <label for="blue">Blue</label><input type="radio" name="color" id="green"><label for="green">Green</label>`;
+  };
+  submit.onclick = () => attempts.push({ step, correct: choices.querySelector('#blue').checked });
+  choices.addEventListener('change', () => {
+    if (step === 5) renderChoices(true);
+  });
+
+  for (const component of components) {
+    step++;
+    owner.className = `component ${component._id}`;
+    renderChoices();
+    if (step === 6) {
+      submit.remove();
+      await sleep(1800);
+      owner.append(submit);
+    }
+    if (step === 7) submit.insertAdjacentHTML('beforebegin', '<button disabled>Submit</button>');
+    if (step === 8) {
+      submit.disabled = true;
+      await sleep(180);
+      submit.disabled = false;
+    }
+    const deadline = Date.now() + 900;
+    while (!attempts.some(attempt => attempt.step === step) && Date.now() < deadline) await sleep(20);
+    s.check(`question ${step} submits its correct selection`, attempts.some(attempt => attempt.step === step && attempt.correct));
+    if (step === 7) submit.previousElementSibling.remove();
+  }
+
+  owner.append(env.doc.createElement('span'));
+  await sleep(200);
+  s.check('each question submits exactly once despite reusing its Submit control',
+    attempts.map(attempt => attempt.step).join(',') === '1,2,3,4,5,6,7,8', JSON.stringify(attempts));
+  s.finish();
+  env.close();
+}
+
+// ---------------------------------------------------------------------------
 // Scenario W: Auto-solver (Ctrl+Shift+Y) selects answers, never submits
 // ---------------------------------------------------------------------------
 async function scenarioAutoSolve() {
@@ -1467,6 +2097,7 @@ async function scenarioHotkeyPressSemantics() {
 async function main() {
   console.log('Running NetAcad solver stress suite...\n');
   await scenarioScale();
+  await scenarioProgressiveLoad();
   await scenarioIdempotency();
   await scenarioShadow();
   await scenarioIframe();
@@ -1488,6 +2119,16 @@ async function main() {
   await scenarioToggleScopes();
   await scenarioAccordionColors();
   await scenarioMatchPairColors();
+  await scenarioMatchingDropdown();
+  await scenarioMatchingDropdownNoSubmit();
+  await scenarioMatchingPairsDropdown();
+  await scenarioShuffledOptions();
+  await scenarioAnswerExport();
+  await scenarioAmbiguousLabels();
+  await scenarioBrutalLateChoices();
+  await scenarioBrutalProgressiveLoad();
+  await scenarioBrutalSharedSubmit();
+  await scenarioBrutalSubmitAcrossQuestions();
   await scenarioAutoSolve();
   await scenarioBrutal();
   await scenarioBrutalOnDemand();

@@ -12,8 +12,8 @@ to that project. This is an independently maintained derivative, not a Cisco pro
 
 | Browser | File |
 | --- | --- |
-| Chrome, Edge, Brave, Vivaldi | `netacad-companion-v0.1.4-chromium.zip` |
-| Firefox 128+ | `netacad-companion-v0.1.4-firefox.xpi` |
+| Chrome, Edge, Brave, Vivaldi | `netacad-companion-v0.1.5-chromium.zip` |
+| Firefox 128+ | `netacad-companion-v0.1.5-firefox.xpi` |
 
 For Chromium browsers, extract the ZIP, open `chrome://extensions`, enable Developer
 mode and choose **Load unpacked**. Select the folder containing `manifest.json`.

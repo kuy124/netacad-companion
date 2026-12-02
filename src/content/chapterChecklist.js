@@ -43,7 +43,7 @@ const readOutline = () => {
     } else if (chapter) {
       const title = text(button).replace(/\s*\d+\s*\/\s*\d+\s*$/, '').trim();
       chapter.topics.push({
-        title, key: title.match(/^(\d+\.\d+)(?=[.\s]|$)/)?.[1] || title,
+        title, key: title.match(/^(\d+(?:\.\d+)+)(?=[.\s]|$)/)?.[1] || title,
         button, locked: button.disabled || button.getAttribute('aria-disabled') === 'true'
           || /\bprerequisites?\b/i.test(title),
       });
@@ -55,7 +55,7 @@ const readOutline = () => {
 const topicDocument = topic => {
   const documents = [];
   for (const iframe of deepHtmlSearchAll(document, 'iframe')) {
-    try { if (iframe.contentDocument) documents.push(iframe.contentDocument); } catch (e) { /* Different origin. */ }
+    try { if (rendered(iframe) && iframe.contentDocument) documents.push(iframe.contentDocument); } catch (e) { /* Different origin. */ }
   }
   documents.push(document);
   const key = topic.key.toLowerCase();
@@ -382,7 +382,7 @@ const walkTopic = async (topic, currentTopic, controls, controller, pace, solve,
         }, signal, 'Video playback did not finish. The player may require full playback.', skipVideo
           ? 15000 : Math.min(1800000, Math.max(60000, duration * 1000 + 15000)));
       } finally {
-        if (paused) video.pause();
+        if (paused || signal.aborted) video.pause();
         video.muted = muted;
         video.loop = loop;
       }
