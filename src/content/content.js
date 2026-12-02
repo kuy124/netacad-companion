@@ -567,7 +567,10 @@ const ensureModeBadge = () => {
           }
           #${MODE_CONTROLS_ID} input[role="switch"]:checked { background: #4c8a31; border-color: #4c8a31; }
           #${MODE_CONTROLS_ID} input[role="switch"]:checked::before { transform: translateX(14px); }
-          #${MODE_CONTROLS_ID} .solver-footer { padding: 14px 18px; border-top: 1px solid #e3e7e9; background: #f7f9f9; }
+          #${MODE_CONTROLS_ID} .solver-footer {
+            display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px;
+            padding: 14px 18px; border-top: 1px solid #e3e7e9; background: #f7f9f9;
+          }
           #${MODE_CONTROLS_ID} .solver-select {
             display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; min-height: 40px;
             padding: 8px 10px; border: 1px solid #579e39; border-radius: 3px; background: #6abf4b; color: #17320c; font-weight: 600;
@@ -576,11 +579,11 @@ const ensureModeBadge = () => {
           #${MODE_CONTROLS_ID} .solver-select kbd { color: #274b19; border-color: #4a902e; background: #ffffff4d; }
           #${MODE_CONTROLS_ID} .solver-export {
             display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px;
-            margin-top: 8px; padding: 8px 10px; border: 1px solid #7a868c; border-radius: 3px; background: #fff; font-weight: 600;
+            padding: 8px 10px; border: 1px solid #7a868c; border-radius: 3px; background: #fff; font-weight: 600;
           }
           #${MODE_CONTROLS_ID} .solver-export:not([aria-disabled="true"]):hover { border-color: var(--solver-accent); background: #f5f9f2; }
           #${MODE_CONTROLS_ID} .solver-export[aria-disabled="true"] { cursor: wait; background: #eef2f4; }
-          #${MODE_CONTROLS_ID} .solver-export-status { margin: 6px 0 0 37px; color: #59636b; font-size: 12px; }
+          #${MODE_CONTROLS_ID} .solver-export-status { margin: 0; margin-inline-start: 37px; color: #59636b; font-size: 12px; }
           #${MODE_CONTROLS_ID} .solver-close { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 3px; color: #59636b; }
           #${MODE_CONTROLS_ID} .solver-close:hover { background: #edf0f1; color: #273139; }
           #${MODE_CONTROLS_ID} :focus-visible { outline: 2px solid #1673a5; outline-offset: 3px; }
@@ -621,14 +624,14 @@ const ensureModeBadge = () => {
             <span class="solver-shortcut" aria-hidden="true"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>H</kbd></span>
             <input id="netacad-solver-highlights" type="checkbox" role="switch" aria-label="Answer highlights" aria-keyshortcuts="Control+Shift+H">
           </label>
-          <footer class="solver-footer">
+          <div class="solver-footer" role="group" aria-label="Answer actions">
             <button type="button" class="solver-select" aria-label="Select answers" aria-keyshortcuts="Control+Shift+Y"><span>Select answers</span><span class="solver-shortcut" aria-hidden="true"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Y</kbd></span></button>
             <button type="button" class="solver-export" aria-describedby="netacad-solver-export-status">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4"/></svg>
               <span>Export answers</span>
             </button>
             <p id="netacad-solver-export-status" class="solver-export-status" role="status">Download a JSON report.</p>
-          </footer>
+          </div>
         </section>`;
       const closeControls = () => {
         controls.open = false;

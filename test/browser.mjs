@@ -167,6 +167,7 @@ async function testExportAnswers(browser) {
   const page = await browser.newPage({ viewport: { width: 320, height: 280 } });
   try {
     await boot(browser, 'safe', page, []);
+    await page.addStyleTag({ content: 'footer { display: flex !important; align-items: center; }' });
     const controls = page.locator('#netacad-solver-controls');
     await controls.locator(':scope > summary').click();
     const button = controls.getByRole('button', { name: 'Export answers', exact: true });
@@ -178,6 +179,12 @@ async function testExportAnswers(browser) {
     if (!hasStatus) return;
 
     await button.scrollIntoViewIfNeeded();
+    check('NetAcad footer styles do not put the export controls on one row',
+      await controls.locator('.solver-footer').evaluate(actions => {
+        const [select, exportButton, status] = [...actions.children].map(element => element.getBoundingClientRect());
+        return select.bottom <= exportButton.top && exportButton.bottom <= status.top
+          && actions.scrollWidth === actions.clientWidth;
+      }));
     const box = await button.boundingBox();
     check('Export answers fits a narrow panel with a full-size tap target', box?.height >= 44
       && box.x >= 0 && box.x + box.width <= 320 && box.y >= 0 && box.y + box.height <= 280);

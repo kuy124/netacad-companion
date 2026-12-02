@@ -4,6 +4,7 @@
 
 - **Export answers** identifies the JSON download and shows when it is preparing, starts, or needs a retry.
 - Exporting before questions load shows what to do next. Repeat clicks during export no longer start duplicate downloads.
+- **Select answers**, **Export answers**, and its status stay stacked when NetAcad uses a horizontal footer layout.
 
 ## 0.1.5
 
