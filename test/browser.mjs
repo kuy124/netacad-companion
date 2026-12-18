@@ -112,9 +112,9 @@ const HTML = `<!DOCTYPE html><html><body>
 const press = key => `document.dispatchEvent(new KeyboardEvent('keydown',
   { key: '${key}', ctrlKey: true, shiftKey: true, bubbles: true }));`;
 
-async function boot(browser, mode, target, components = COMPONENTS) {
+async function boot(browser, mode, target, components = COMPONENTS, html = HTML, setup = null) {
   const page = target || await browser.newPage();
-  await page.setContent(HTML);
+  await page.setContent(html);
 
   await page.evaluate(({ url, mode }) => {
     window.__clicks = [];
@@ -144,6 +144,9 @@ async function boot(browser, mode, target, components = COMPONENTS) {
       : { ok: false, json: async () => [] };
     void url;
   }, { url: COMPONENT_URL, mode });
+
+  if (setup)
+    await page.evaluate(setup, components.length);
 
   await page.evaluate(c => { window.__COMPONENTS__ = c; }, components);
   await page.evaluate(code => { (0, eval)(code); }, bundle);
@@ -237,6 +240,361 @@ async function testExportAnswers(browser) {
   }
 }
 
+async function testSequentialBrutalQuestions(browser) {
+  console.log('\n== Brutal mode follows reused question containers ==');
+  const count = 15;
+  const components = Array.from({ length: count }, (_, index) => ({
+    _id: `q${index + 1}`,
+    _component: 'mcq',
+    body: `<p>Question body ${index + 1}</p>`,
+    _items: [
+      { text: `<p>Correct ${index + 1}</p>`, _isCorrect: true },
+      { text: `<p>Wrong ${index + 1}</p>`, _isCorrect: false },
+    ],
+  }));
+  const html = `<!DOCTYPE html><html><body>
+    <div class="component q1" data-question="1"><div id="question-content"><div>Question body 1</div>
+      <input type="radio" name="answer" id="correct"><label for="correct">Correct 1</label>
+      <input type="radio" name="answer" id="wrong"><label for="wrong">Wrong 1</label>
+    </div><button id="submit">Submit</button>
+    </div>
+  </body></html>`;
+  const page = await boot(browser, 'brutal', undefined, components, html, total => {
+    let current = 1;
+    window.__sequenceSubmits = [];
+    const submit = document.getElementById('submit');
+    const question = document.querySelector('.component');
+    submit.onclick = () => {
+      window.__sequenceSubmits.push({ question: current,
+        correct: document.getElementById('correct').checked && !document.getElementById('wrong').checked });
+      if (current >= total) return;
+      current++;
+      question.className = `component q${current}`;
+      question.dataset.question = String(current);
+      question.querySelector('#question-content').innerHTML = `<div>Question body ${current}</div>
+        <input type="radio" name="answer" id="correct"><label for="correct">Correct ${current}</label>
+        <input type="radio" name="answer" id="wrong"><label for="wrong">Wrong ${current}</label>`;
+    };
+  });
+
+  try {
+    await page.waitForTimeout(3000);
+    const submitted = await page.evaluate(() => window.__sequenceSubmits);
+    check('Brutal answers and submits every reused question container', submitted.length === count
+      && submitted.every((entry, index) => entry.question === index + 1 && entry.correct),
+      JSON.stringify(submitted));
+  } finally {
+    await page.close();
+  }
+}
+
+async function testBrutalRedrawnAnswers(browser) {
+  console.log('\n== Brutal retries answers replaced during validation ==');
+  const html = `<!doctype html><html><body>
+    <div class="component m1"><p>Match the step to its order.</p>
+      <div id="choices"><button data-id="0">4th</button><button data-id="0">Apply policies.</button>
+        <button data-id="1">1st</button><button data-id="1">Identify assets.</button></div>
+      <button id="submit" disabled>Submit</button>
+    </div></body></html>`;
+  const page = await boot(browser, 'brutal', undefined, COMPONENTS.slice(1), html, () => {
+    const choices = document.getElementById('choices');
+    const markup = choices.innerHTML;
+    const submit = document.getElementById('submit');
+    let redrawn = false;
+    let answerClicks = 0;
+    window.__redrawSubmits = [];
+    submit.onclick = () => window.__redrawSubmits.push(choices.querySelectorAll('[data-selected]').length);
+    choices.addEventListener('click', event => {
+      const button = event.target.closest('button');
+      if (!button) return;
+      answerClicks++;
+      button.toggleAttribute('data-selected');
+      if (!redrawn) {
+        redrawn = true;
+        setTimeout(() => choices.append(document.createElement('span')), 20);
+        setTimeout(() => {
+          window.__beforeRedraw = { clicks: answerClicks, selected: choices.querySelectorAll('[data-selected]').length };
+          choices.innerHTML = markup;
+          window.__answersRedrawn = true;
+        }, 250);
+      }
+      if (window.__answersRedrawn && choices.querySelectorAll('[data-selected]').length === 4)
+        submit.disabled = false;
+    });
+  });
+
+  try {
+    await page.waitForFunction(() => window.__answersRedrawn);
+    check('validation mutations preserve existing matching controls without repeated clicks',
+      await page.evaluate(() => window.__beforeRedraw.clicks === 4 && window.__beforeRedraw.selected === 4));
+    await page.waitForFunction(() => window.__redrawSubmits.length > 0, null, { timeout: 2000 }).catch(error => {
+      if (error.name !== 'TimeoutError') throw error;
+    });
+    const submissions = await page.evaluate(() => window.__redrawSubmits);
+    check('replaced matching controls are selected again before submitting', submissions.join(',') === '4',
+      JSON.stringify(submissions));
+    await page.evaluate(() => document.querySelector('.component').append(document.createElement('span')));
+    await page.waitForTimeout(250);
+    check('unrelated DOM changes do not toggle selected matching controls or resubmit',
+      await page.evaluate(() => window.__redrawSubmits.length === 1
+        && document.querySelectorAll('#choices [data-selected]').length === 4));
+  } finally {
+    await page.close();
+  }
+
+  const dropdown = await boot(browser, 'brutal', undefined, COMPONENTS.slice(1), `<!doctype html><html><body>
+    <div class="component m1"><p>Match the step to its order.</p>
+      <div><span>4th</span><select><option value="">Choose</option><option value="correct">Apply policies.</option></select></div>
+      <div><span>1st</span><select><option value="">Choose</option><option value="correct">Identify assets.</option></select></div>
+      <button id="submit" disabled>Submit</button>
+    </div></body></html>`, () => {
+    const question = document.querySelector('.component');
+    const submit = document.getElementById('submit');
+    let redrawn = false;
+    window.__dropdownSubmits = [];
+    question.addEventListener('change', event => {
+      if (!redrawn) {
+        redrawn = true;
+        event.target.outerHTML = event.target.outerHTML;
+      }
+      submit.disabled = [...question.querySelectorAll('select')].some(select => select.value !== 'correct');
+    });
+    submit.onclick = () => window.__dropdownSubmits.push([...question.querySelectorAll('select')]
+      .every(select => select.value === 'correct'));
+  });
+  try {
+    await dropdown.waitForFunction(() => window.__dropdownSubmits.length > 0, null, { timeout: 2000 }).catch(error => {
+      if (error.name !== 'TimeoutError') throw error;
+    });
+    const submissions = await dropdown.evaluate(() => window.__dropdownSubmits);
+    check('dropdowns replaced by a change handler are reselected before submitting',
+      submissions.length === 1 && submissions[0] === true, JSON.stringify(submissions));
+  } finally {
+    await dropdown.close();
+  }
+}
+
+async function testBrutalHiddenBodyDuplicates(browser) {
+  console.log('\n== Brutal ignores hidden aria-label body duplicates ==');
+  const body = 'What is the purpose of a backdoor?';
+  const components = [{
+    _id: 'q5', _component: 'mcq', body: `<p>${body}</p>`,
+    _items: [
+      { text: 'Wrong option', _isCorrect: false },
+      { text: 'Correct option', _isCorrect: true },
+    ],
+  }];
+  const html = `<!doctype html><html><head><style>
+    .aria-label { position: absolute; width: 0; height: 0; overflow: hidden; }
+  </style></head><body><div class="article">
+    <div class="component q5">
+      <span class="aria-label" aria-hidden="true">Question 5 <p>${body}</p></span>
+      <div id="visible-body"></div>
+      <input type="radio" name="q5" id="q5-wrong-input"><label id="q5-wrong-label" for="q5-wrong-input">Wrong option</label>
+      <input type="radio" name="q5" id="q5-correct-input"><label id="q5-correct-label" for="q5-correct-input">Correct option</label>
+    </div>
+    <div class="toolbar"><button id="submit" disabled>Submit</button></div>
+  </div></body></html>`;
+  const page = await boot(browser, 'brutal', undefined, components, html, () => {
+    const body = 'What is the purpose of a backdoor?';
+    const host = document.createElement('base-view');
+    host.attachShadow({ mode: 'open' }).innerHTML = `<div class="component__body"><p>${body}</p></div>`;
+    document.getElementById('visible-body').append(host);
+    window.__hiddenBodySubmits = 0;
+    const submit = document.getElementById('submit');
+    submit.onclick = () => { window.__hiddenBodySubmits++; };
+    document.querySelector('.component').addEventListener('change', () => {
+      setTimeout(() => { submit.disabled = false; }, 60);
+    });
+  });
+
+  try {
+    await page.waitForFunction(() => window.__hiddenBodySubmits > 0, null, { timeout: 2000 }).catch(error => {
+      if (error.name !== 'TimeoutError') throw error;
+    });
+    const state = await page.evaluate(() => ({
+      submits: window.__hiddenBodySubmits,
+      correct: document.getElementById('q5-correct-input').checked,
+      highlighted: document.getElementById('q5-correct-label').classList.contains('netacad-solver-highlight'),
+    }));
+    check('Brutal selects, highlights and submits when aria-label duplicates the body',
+      state.submits === 1 && state.correct && state.highlighted, JSON.stringify(state));
+  } finally {
+    await page.close();
+  }
+}
+
+async function testBrutalLateShadowSubmit(browser) {
+  console.log('\n== Brutal waits for a late shared submit control ==');
+  const components = [{
+    _id: 'q7', _component: 'mcq', body: '<p>Late submit body</p>',
+    _items: [
+      { text: 'Wrong option', _isCorrect: false },
+      { text: 'Correct option', _isCorrect: true },
+    ],
+  }];
+  const html = `<!doctype html><html><body>
+    <div class="article">
+      <div class="component q7"><p>Late submit body</p>
+        <input type="radio" name="q7" id="q7-wrong-input"><label id="q7-wrong-label" for="q7-wrong-input">Wrong option</label>
+        <input type="radio" name="q7" id="q7-correct-input"><label id="q7-correct-label" for="q7-correct-input">Correct option</label>
+      </div>
+      <toolbar-view></toolbar-view>
+    </div></body></html>`;
+  const page = await boot(browser, 'brutal', undefined, components, html, () => {
+    window.__lateSubmits = 0;
+    document.querySelector('.component').addEventListener('change', () => {
+      setTimeout(() => {
+        const shadow = document.querySelector('toolbar-view').attachShadow({ mode: 'open' });
+        const button = document.createElement('button');
+        button.textContent = 'Submit';
+        button.onclick = () => { window.__lateSubmits++; };
+        shadow.append(button);
+      }, 150);
+    });
+  });
+  try {
+    await page.waitForFunction(() => window.__lateSubmits > 0, null, { timeout: 2500 }).catch(error => {
+      if (error.name !== 'TimeoutError') throw error;
+    });
+    const state = await page.evaluate(() => ({
+      submits: window.__lateSubmits,
+      correct: document.getElementById('q7-correct-input').checked,
+      highlighted: document.getElementById('q7-correct-label').classList.contains('netacad-solver-highlight'),
+    }));
+    check('Brutal finds and clicks a shared Submit added after selection',
+      state.submits === 1 && state.correct && state.highlighted, JSON.stringify(state));
+  } finally {
+    await page.close();
+  }
+}
+
+async function testBrutalIgnoresOffscreenSlides(browser) {
+  console.log('\n== Brutal ignores offscreen carousel sibling questions ==');
+  const components = ['q5', 'q6'].map(id => ({
+    _id: id, _component: 'mcq', body: `<p>Body ${id}</p>`,
+    _items: [
+      { text: 'Wrong option', _isCorrect: false },
+      { text: 'Correct option', _isCorrect: true },
+    ],
+  }));
+  const html = `<!doctype html><html><head><style>
+    body { margin: 0; }
+    .track { display: flex; }
+    .component { flex: 0 0 100vw; }
+  </style></head><body>
+    <div class="article"><div class="track">
+      <div class="component q5"><p>Body q5</p>
+        <input type="radio" name="q5" id="q5-wrong-input"><label id="q5-wrong-label" for="q5-wrong-input">Wrong option</label>
+        <input type="radio" name="q5" id="q5-correct-input"><label id="q5-correct-label" for="q5-correct-input">Correct option</label>
+      </div>
+      <div class="component q6"><p>Body q6</p>
+        <input type="radio" name="q6" id="q6-wrong-input"><label id="q6-wrong-label" for="q6-wrong-input">Wrong option</label>
+        <input type="radio" name="q6" id="q6-correct-input"><label id="q6-correct-label" for="q6-correct-input">Correct option</label>
+      </div>
+    </div><div class="toolbar"><button id="submit">Submit</button></div></div>
+  </body></html>`;
+  const page = await boot(browser, 'brutal', undefined, components, html, () => {
+    window.__slideSiblingSubmits = 0;
+    document.getElementById('submit').onclick = () => { window.__slideSiblingSubmits++; };
+  });
+  try {
+    await page.waitForFunction(() => window.__slideSiblingSubmits > 0, null, { timeout: 2000 }).catch(error => {
+      if (error.name !== 'TimeoutError') throw error;
+    });
+    const state = await page.evaluate(() => ({
+      submits: window.__slideSiblingSubmits,
+      correct: document.getElementById('q5-correct-input').checked,
+      highlighted: document.getElementById('q5-correct-label').classList.contains('netacad-solver-highlight'),
+      offscreenUntouched: !document.getElementById('q6-correct-input').checked,
+    }));
+    check('Brutal submits the visible slide without waiting for unrendered offscreen slides',
+      state.submits === 1 && state.correct && state.highlighted && state.offscreenUntouched, JSON.stringify(state));
+  } finally {
+    await page.close();
+  }
+}
+
+async function testAnimatedBrutalQuestions(browser) {
+  console.log('\n== Brutal follows animated exam slides ==');
+  const components = Array.from({ length: 15 }, (_, index) => ({
+    _id: `slide${index + 1}`, _component: 'mcq', body: `Slide ${index + 1}`,
+    _items: [{ text: 'Correct', _shouldBeSelected: true }, { text: 'Wrong', _shouldBeSelected: false }],
+  }));
+  const html = `<!doctype html><html><head><style>
+    body { margin: 0; overflow: hidden; }
+    #track { display: flex; transition: transform .5s linear; }
+    .component { flex: 0 0 100vw; }
+  </style></head><body><div id="track">${components.map(({ _id: id, body }) => `
+    <div class="component ${id}"><p>${body}</p>
+      <input type="radio" name="${id}" id="${id}-correct"><label for="${id}-correct">Correct</label>
+      <input type="radio" name="${id}" id="${id}-wrong"><label for="${id}-wrong">Wrong</label>
+      <button type="button">Submit</button>
+    </div>`).join('')}</div></body></html>`;
+  const page = await boot(browser, 'brutal', undefined, components, html, total => {
+    window.__slideSubmits = [];
+    const track = document.getElementById('track');
+    track.addEventListener('click', event => {
+      if (event.target.tagName !== 'BUTTON') return;
+      const question = event.target.closest('.component');
+      window.__slideSubmits.push({ id: question.classList[1],
+        correct: question.querySelector('input').checked && !question.querySelectorAll('input')[1].checked,
+        highlighted: question.querySelector('label').classList.contains('netacad-solver-highlight') });
+      const next = Math.min(window.__slideSubmits.length, total - 1);
+      track.style.transform = `translateX(-${next * 100}vw)`;
+    });
+  });
+  try {
+    await page.waitForFunction(() => window.__slideSubmits.length === 15, null, { timeout: 15000 }).catch(error => {
+      if (error.name !== 'TimeoutError') throw error;
+    });
+    const submissions = await page.evaluate(() => window.__slideSubmits);
+    check('all 15 animated slides are highlighted, selected and submitted in order', submissions.length === 15
+      && submissions.every((entry, index) => entry.id === `slide${index + 1}` && entry.correct && entry.highlighted),
+      JSON.stringify(submissions));
+  } finally {
+    await page.close();
+  }
+
+  const shadow = await boot(browser, 'safe', undefined, components, html, () => {
+    const host = document.createElement('course-view');
+    host.attachShadow({ mode: 'open' }).append(document.querySelector('style'), document.getElementById('track'));
+    document.body.append(host);
+  });
+  try {
+    await shadow.waitForFunction(() => document.querySelector('course-view').shadowRoot
+      .querySelector('.slide1 label').classList.contains('netacad-solver-highlight'));
+    await shadow.waitForTimeout(300);
+    await shadow.evaluate(() => {
+      window.__highlightMotionRects = 0;
+      const getRect = Element.prototype.getBoundingClientRect;
+      Element.prototype.getBoundingClientRect = function () {
+        if (this.closest('.component')) window.__highlightMotionRects++;
+        return getRect.call(this);
+      };
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'h', ctrlKey: true, shiftKey: true, bubbles: true }));
+    });
+    await shadow.waitForTimeout(500);
+    check('highlight color transitions do not rescan questions',
+      await shadow.evaluate(() => window.__highlightMotionRects === 0));
+    await shadow.evaluate(() => {
+      document.querySelector('course-view').shadowRoot.getElementById('track').style.transform = 'translateX(-1400vw)';
+    });
+    await shadow.waitForFunction(() => document.querySelector('course-view').shadowRoot
+      .querySelector('.slide15 label').classList.contains('netacad-solver-highlight'), null, { timeout: 2000 }).catch(error => {
+      if (error.name !== 'TimeoutError') throw error;
+    });
+    check('Easy highlights the arriving slide across shadow roots without selecting or submitting',
+      await shadow.evaluate(() => {
+        const root = document.querySelector('course-view').shadowRoot;
+        return root.querySelector('.slide15 label').classList.contains('netacad-solver-highlight')
+          && !root.querySelector('input:checked') && window.__clicks.length === 0;
+      }));
+  } finally {
+    await shadow.close();
+  }
+}
+
 async function main() {
   const pw = loadPlaywright();
 
@@ -248,10 +606,28 @@ async function main() {
 
   const executablePath = findChromium();
   const browser = await pw.chromium.launch(executablePath ? { executablePath } : {});
+  if (process.argv.includes('--brutal-transitions')) {
+    await testSequentialBrutalQuestions(browser);
+    await testBrutalRedrawnAnswers(browser);
+    await testBrutalHiddenBodyDuplicates(browser);
+    await testBrutalLateShadowSubmit(browser);
+    await testBrutalIgnoresOffscreenSlides(browser);
+    await testAnimatedBrutalQuestions(browser);
+    await browser.close();
+    console.log(`TOTAL: ${totalPass}/${totalPass + totalFail} checks passed`);
+    process.exitCode = totalFail ? 1 : 0;
+    return;
+  }
   const page = await boot(browser);
 
   console.log('Running real-browser solver suite...\n');
   await testExportAnswers(browser);
+  await testSequentialBrutalQuestions(browser);
+  await testBrutalRedrawnAnswers(browser);
+  await testBrutalHiddenBodyDuplicates(browser);
+  await testBrutalLateShadowSubmit(browser);
+  await testBrutalIgnoresOffscreenSlides(browser);
+  await testAnimatedBrutalQuestions(browser);
 
   console.log('== Idle must never solve ==');
   await page.waitForTimeout(5000);

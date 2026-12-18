@@ -5,6 +5,8 @@
 - Chromium browsers now capture NetAcad component requests directly from page fetch and XHR calls when the browser does not report them through `webRequest`.
 - Fetch requests created with a `Request` object are supported by the launch interceptor.
 - Cross-origin course frames no longer stop answer-data capture when their top-level URL cannot be read.
+- Brutal mode now locates the visible question body instead of hidden screen-reader duplicates, restoring highlights and solving on later final-exam questions.
+- Offscreen carousel slides no longer block the visible question's shared Submit control, and late or asynchronously enabled Submit controls are retried briefly.
 
 ## 0.1.6
 

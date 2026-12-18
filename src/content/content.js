@@ -966,7 +966,7 @@ const findQuestionElement = (questionDiv, body) => {
   if (cached && cached.body === body && cached.element?.isConnected)
     return cached.element;
 
-  const element = deepHtmlFindByTextContent(questionDiv, body);
+  const element = deepHtmlFindByTextContent(questionDiv, body, candidate => isVisibleElement(candidate, false));
   questionElementCache.set(questionDiv, { body, element });
   return element;
 };
@@ -1577,7 +1577,19 @@ const highlightQuestion = question => {
 // ---------------------------------------------------------------------------
 
 // Non-native widgets may not expose a readable selection after their clicks.
-const autoSolvedQuestions = new WeakSet();
+const autoSolvedQuestions = new WeakMap();
+const answerControls = question => question.rows
+  ? question.rows.map(({ scope }) => rowSearch(scope, DROPDOWN_BUTTON_SELECTOR) || rowSearch(scope, 'select'))
+  : question.inputs.flat().map(entry => entry.input || entry);
+
+const wasAutoSolved = question => {
+  const solved = autoSolvedQuestions.get(question.questionDiv);
+  if (!solved) return false;
+
+  const controls = answerControls(question);
+  return solved.length === controls.length && controls.every((control, index) =>
+    control?.isConnected && control === solved[index]);
+};
 
 const clickAnswer = element => {
   if (!element || typeof element.click !== 'function' || element.matches?.(':disabled, [aria-disabled="true"]'))
@@ -1677,19 +1689,20 @@ const fillOpenText = question => {
 };
 
 const autoSolveQuestion = async question => {
-  if (autoSolvedQuestions.has(question.questionDiv))
+  if (wasAutoSolved(question))
     return 0;
 
   try {
     if (question.questionType === 'basic') return selectBasicAnswers(question);
 
+    const controls = answerControls(question);
     let selected = null;
     if (question.questionType === 'match') selected = selectMatchPairs(question);
     if (question.questionType === 'matchingDropdown') selected = await selectMatchingDropdownAnswers(question);
     if (question.questionType === 'textOption') selected = selectTextOptions(question);
     if (question.questionType === 'openText') selected = fillOpenText(question);
     if (selected !== null)
-      autoSolvedQuestions.add(question.questionDiv);
+      autoSolvedQuestions.set(question.questionDiv, controls);
 
     return selected;
   } catch (e) {
@@ -1735,9 +1748,9 @@ const wasSubmitted = question => question.componentElement
   && submissionElement(question).getAttribute(SUBMITTED_QUESTION_ATTR) === question.id;
 const isSubmitDisabled = button => button.matches(':disabled, [aria-disabled="true"]');
 
-const findSubmitButton = (scope, owners) => {
+const findSubmitButton = (scope, owners, forceRefresh = false) => {
   let cached = submitCandidates.get(scope);
-  if (cached?.version !== submitCandidateVersion) {
+  if (forceRefresh || cached?.version !== submitCandidateVersion) {
     const buttons = deepHtmlSearchAll(scope, 'button, input[type="submit"], input[type="button"], a[href], [role="button"]').filter(element => {
       return [element.textContent, element.value, element.getAttribute('aria-label')].some(value => {
         const text = normalizeElementText(value);
@@ -1761,15 +1774,15 @@ const findSubmitButton = (scope, owners) => {
   return disabled;
 };
 
-const findQuestionSubmit = (owner, owners, once) => {
+const findQuestionSubmit = (owner, owners, once, forceRefresh = false) => {
   const doc = owner.ownerDocument;
   // A Submit control may be a sibling, including across shadow roots.
   for (let scope = owner; scope && scope !== doc.body && scope !== doc;
     scope = scope.parentNode || scope.host) {
-    const button = findSubmitButton(scope, owners);
+    const button = findSubmitButton(scope, owners, forceRefresh);
     if (button) return button;
   }
-  if (!once && !owner.matches?.('.component')) return findSubmitButton(doc, owners);
+  if (!once && !owner.matches?.('.component')) return findSubmitButton(doc, owners, forceRefresh);
 };
 
 const questionAncestors = owner => {
@@ -1780,7 +1793,7 @@ const questionAncestors = owner => {
 
 const isReadyForSubmit = question => question.questionType === 'basic'
   ? question.items.some(isCorrectItem) && basicSelectionMatches(question, findAnswerInputsBasic(question))
-  : autoSolvedQuestions.has(question.questionDiv);
+  : wasAutoSolved(question);
 
 const questionsSharingSubmit = (button, owner, once) => {
   if (questionAncestors(button).has(owner)) return [];
@@ -1791,8 +1804,14 @@ const questionsSharingSubmit = (button, owner, once) => {
     if (other === owner || other.ownerDocument !== owner.ownerDocument || other.classList?.contains('is-complete')) return false;
     if (question.questionType === 'basic' && !question.items.some(isCorrectItem)) return false;
 
-    return isVisibleElement(question.questionElement || question.questionDiv, false)
-      && findQuestionSubmit(other, questionAncestors(other), once) === button;
+    const anchor = question.questionElement?.isConnected ? question.questionElement : question.questionDiv;
+    if (!isVisibleElement(anchor, false)) return false;
+    // Carousels keep adjacent slides mounted off to the side with real layout
+    // boxes. They are separate views, not unanswered fields in this form.
+    const rect = anchor.getBoundingClientRect?.();
+    const view = anchor.ownerDocument?.defaultView;
+    if (!rect || !view || rect.right <= 0 || rect.left >= view.innerWidth) return false;
+    return findQuestionSubmit(other, questionAncestors(other), once) === button;
   });
 };
 
@@ -1804,8 +1823,11 @@ const submitAnswers = async (question, { once = false, signal, force = false, su
   const owners = questionAncestors(owner);
   let button;
 
-  // Automatic runs retry on renderer mutations. Checklist calls can await validation.
-  const maxAttempts = once || force ? 100 : 0;
+  // Automatic runs normally submit once the answer is ready, but NetAcad can
+  // reveal its shared Submit control or enable it a beat later. Retry briefly
+  // so a fast answer click never races that render (checklist calls await
+  // validation; forced runs get the full validation window).
+  let maxAttempts = once || force ? 100 : 20;
   for (let attempt = 0; attempt <= maxAttempts; attempt++) {
     if (attempt) await new Promise(resolve => setTimeout(resolve, 50));
     const controls = getTabControls();
@@ -1816,7 +1838,9 @@ const submitAnswers = async (question, { once = false, signal, force = false, su
         || (controls?.dataset.checklistRunning && !force))))
       return false;
 
-    button = findQuestionSubmit(owner, owners, once);
+    button = findQuestionSubmit(owner, owners, once, attempt > 0);
+    if (!once && !force && button && isSubmitDisabled(button) && maxAttempts < 40)
+      maxAttempts = 40;
     if (button && (submitted.has(button) || (once && submittedButtons.has(button))))
       return false;
 
@@ -2101,6 +2125,14 @@ const observeQuestionScope = scope => {
     attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'id', 'for', 'type', 'alt', 'role', 'href', 'value', 'aria-label', 'disabled', 'aria-disabled']
   });
   scope.addEventListener('scroll', queueQuestionRefresh, true);
+  for (const type of ['transitionend', 'animationend']) {
+    scope.addEventListener(type, event => {
+      if (ignoreRefreshNode(event.target) || (type === 'transitionend'
+        && event.target.classList?.contains(HIGHLIGHT_CLASS)
+        && ['background-color', 'outline-color'].includes(event.propertyName))) return;
+      queueQuestionRefresh();
+    }, true);
+  }
   scope.addEventListener('change', event => {
     if ((getTabControls()?.dataset.mode || mode) === 'brutal' && !ignoreRefreshNode(event.target))
       queueQuestionRefresh();

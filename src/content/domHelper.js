@@ -76,7 +76,7 @@ export const deepHtmlSearch = (document, selector, unwrap = false, count = 1) =>
   return null;
 };
 
-export const deepHtmlFindByTextContent = (currentDocument, textContent) => {
+export const deepHtmlFindByTextContent = (currentDocument, textContent, accept = () => true) => {
   if (!currentDocument)
     return null;
 
@@ -84,7 +84,7 @@ export const deepHtmlFindByTextContent = (currentDocument, textContent) => {
 
   const directMatch = [...currentDocument.querySelectorAll('*')]
     .reverse()
-    .find(el => el.textContent.trim() === textContent);
+    .find(el => accept(el) && el.textContent.trim() === textContent);
 
   if (directMatch)
     return directMatch;
@@ -92,7 +92,7 @@ export const deepHtmlFindByTextContent = (currentDocument, textContent) => {
   const iframes = currentDocument.querySelectorAll('iframe');
 
   for (const iframe of iframes) {
-    const foundTarget = deepHtmlFindByTextContent(iframe.contentDocument, textContent);
+    const foundTarget = deepHtmlFindByTextContent(iframe.contentDocument, textContent, accept);
 
     if (foundTarget)
       return foundTarget;
@@ -105,7 +105,7 @@ export const deepHtmlFindByTextContent = (currentDocument, textContent) => {
     if (!host.shadowRoot)
       continue;
 
-    const foundTarget = deepHtmlFindByTextContent(host.shadowRoot, textContent);
+    const foundTarget = deepHtmlFindByTextContent(host.shadowRoot, textContent, accept);
 
     if (foundTarget)
       return foundTarget;
