@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.7
+
+- Chromium browsers now capture NetAcad component requests directly from page fetch and XHR calls when the browser does not report them through `webRequest`.
+- Fetch requests created with a `Request` object are supported by the launch interceptor.
+- Cross-origin course frames no longer stop answer-data capture when their top-level URL cannot be read.
+
 ## 0.1.6
 
 - **Export answers** identifies the JSON download and shows when it is preparing, starts, or needs a retry.
